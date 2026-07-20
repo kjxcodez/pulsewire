@@ -38,14 +38,17 @@ export function closeRl() {
 /**
  * Prints lifecycle diagnostic details for the readline and stdin streams.
  */
-function printDebugInfo(rl: any) {
+function printDetailedDebugInfo(state: string, rl: any) {
     if (process.env.DEBUG === 'true') {
         console.log(chalk.gray('\n--- DEBUG READLINE LIFECYCLE ---'));
-        console.log(`rl.closed:         ${!!rl.closed}`);
-        console.log(`stdin.destroyed:   ${!!process.stdin.destroyed}`);
-        console.log(`stdin.readable:    ${process.stdin.readable}`);
-        console.log(`stdin.isPaused():  ${process.stdin.isPaused()}`);
-        console.log(`line listeners:    ${rl.listenerCount('line')}`);
+        console.log(`Current State:          ${state}`);
+        console.log(`rl.closed:              ${!!rl.closed}`);
+        console.log(`stdin.destroyed:        ${!!process.stdin.destroyed}`);
+        console.log(`stdin.readable:         ${!!process.stdin.readable}`);
+        console.log(`stdin.isPaused():       ${!!process.stdin.isPaused()}`);
+        console.log(`active line listeners:   ${rl.listenerCount('line')}`);
+        console.log(`active close listeners:  ${rl.listenerCount('close')}`);
+        console.log(`active SIGINT listeners: ${rl.listenerCount('SIGINT')}`);
         console.log(chalk.gray('--------------------------------\n'));
     }
 }
@@ -99,6 +102,48 @@ export function formatManualPostMessage(post: FormattedPost, template: string): 
     }
     
     return `${titleLine}${bodyLine}${footer}`;
+}
+
+/**
+ * Reads multi-line text from stdin. Handles both piped data and direct terminal input.
+ * Interactive mode uses a loop of rl.question() to gather lines.
+ * Piped mode reads synchronously from stdin file descriptor 0.
+ */
+async function collectMultilineInput(state: string): Promise<string | null> {
+    const rl = getRl();
+
+    if (!isatty(0)) {
+        // Piped data: read synchronously from file descriptor 0
+        try {
+            return fs.readFileSync(0, 'utf-8');
+        } catch {
+            return '';
+        }
+    }
+
+    console.log(chalk.bold('\nAI Publishing Assistant'));
+    console.log('Paste or type your update below.');
+    console.log('\nFinish by typing:\n' + chalk.green('END'));
+    console.log('Cancel by typing:\n' + chalk.red('CANCEL') + '\n');
+
+    const lines: string[] = [];
+
+    while (true) {
+        printDetailedDebugInfo(state, rl);
+        const line = await rl.question('');
+        const trimmed = line.trim();
+
+        if (trimmed === 'END') {
+            break;
+        }
+        if (trimmed === 'CANCEL') {
+            return null;
+        }
+
+        lines.push(line);
+    }
+
+    return lines.join('\n');
 }
 
 /**
@@ -176,7 +221,7 @@ export function logDetailedAIError(error: any) {
 }
 
 interface FSMConfig {
-    initialState: 'CollectInput' | 'Generating' | 'Preview' | 'Publishing' | 'WriteCollectFields';
+    initialState: 'CollectInput' | 'Generating' | 'Preview' | 'Publishing';
     rawInput?: string;
     imageUrl?: string;
     post?: FormattedPost;
@@ -187,33 +232,6 @@ interface FSMConfig {
 }
 
 // UI Prompt Printing Helpers
-function renderCollectInputInstructions() {
-    console.log(chalk.bold('\nAI Publishing Assistant'));
-    console.log('Paste or type your update below.');
-    console.log('\nFinish by typing:\n' + chalk.green('END'));
-    console.log('Cancel by typing:\n' + chalk.red('CANCEL') + '\n');
-}
-
-function printGeneratingErrorRecoveryMenu() {
-    console.log('\nAI formatting failed. Choose an option:');
-    console.log('1. Retry AI');
-    console.log('2. Edit manually');
-    console.log('3. Publish raw');
-    console.log('4. Cancel');
-    console.log('Choose option [1-4]: ');
-}
-
-function renderEditingMenu() {
-    console.log('\nEdit Options:');
-    console.log('1. Edit headline');
-    console.log('2. Edit body');
-    console.log('3. Edit source');
-    console.log('4. Edit URL');
-    console.log('5. Edit tags');
-    console.log('6. Done (Back to Preview)');
-    console.log('Choose option [1-6]: ');
-}
-
 function renderPreview(
     post: FormattedPost,
     template: string,
@@ -257,44 +275,6 @@ function renderPreview(
     console.log('[E] Edit');
     console.log('[R] Regenerate');
     console.log('[C] Cancel');
-    console.log('Choose action [P, E, R, C]: ');
-}
-
-function renderPublishingPrompt() {
-    const channelsEnv = process.env.CHANNELS;
-    if (!channelsEnv) return;
-    const channels = channelsEnv.split(',').map(c => c.trim()).filter(Boolean);
-    console.log(chalk.bold('\nDestination Channels:'));
-    channels.forEach((ch, idx) => {
-        console.log(`${idx + 1}. ${ch}`);
-    });
-    console.log(`${channels.length + 1}. All Channels`);
-    console.log(`Publish to [1-${channels.length + 1}]: `);
-}
-
-function saveDraftBackup(
-    id: string,
-    createdAt: string,
-    rawInput: string,
-    post: FormattedPost,
-    imageUrl: string
-) {
-    const manualPost: ManualPost = {
-        id,
-        createdAt,
-        updatedAt: new Date().toISOString(),
-        rawInput,
-        formattedPost: post,
-        provider: process.env.AI_PROVIDER || 'gemini',
-        model: process.env.AI_PROVIDER === 'openrouter' ? (process.env.OPENROUTER_MODEL || '') : (process.env.GEMINI_MODEL || ''),
-        published: false,
-        source: post.source,
-        sourceUrl: post.url,
-        imageUrl: imageUrl || undefined,
-        tags: post.tags
-    };
-    saveManualPost(manualPost);
-    console.log(chalk.yellow(`\nCancelled. Draft saved as ID: ${id}`));
 }
 
 /**
@@ -304,16 +284,8 @@ async function handleGeneratingState(
     rawInput: string,
     style: 'neutral' | 'brief' | 'detailed',
     template: string,
-    imageUrl: string,
     post: FormattedPost
-): Promise<'Preview' | 'GeneratingErrorRecover'> {
-    const configCheck = validateAIConfig();
-    if (!configCheck.valid) {
-        console.error(chalk.red(`\n✗ Configuration Error: ${configCheck.error}`));
-        printGeneratingErrorRecoveryMenu();
-        return 'GeneratingErrorRecover';
-    }
-
+): Promise<boolean> {
     const providerName = (process.env.AI_PROVIDER || 'gemini').toUpperCase();
     const spinner = ora(`Sending to ${providerName}...`).start();
 
@@ -326,135 +298,22 @@ async function handleGeneratingState(
         post.tags = result.post.tags;
         
         spinner.succeed('AI formatting completed!');
-        return 'Preview';
+        return true;
     } catch (err: any) {
         spinner.fail();
         logDetailedAIError(err);
-        printGeneratingErrorRecoveryMenu();
-        return 'GeneratingErrorRecover';
-    }
-}
-
-/**
- * Handles publishing transmission.
- */
-async function handlePublishingState(
-    post: FormattedPost,
-    template: string,
-    imageUrl: string,
-    selectionLine: string,
-    id: string,
-    createdAt: string,
-    rawInput: string
-): Promise<boolean> {
-    const botToken = process.env.BOT_TOKEN;
-    const channelsEnv = process.env.CHANNELS;
-
-    if (!botToken || !channelsEnv) {
-        console.error(chalk.red('✗ Error: Telegram bot config (BOT_TOKEN, CHANNELS) missing in .env.'));
-        return false;
-    }
-
-    const channels = channelsEnv.split(',').map(c => c.trim()).filter(Boolean);
-    const selectedChannels: string[] = [];
-
-    const parsedSelection = parseInt(selectionLine, 10);
-    if (isNaN(parsedSelection) || parsedSelection === channels.length + 1) {
-        selectedChannels.push(...channels);
-    } else if (parsedSelection >= 1 && parsedSelection <= channels.length) {
-        selectedChannels.push(channels[parsedSelection - 1]);
-    } else {
-        console.log(chalk.red('✗ Invalid selection.'));
-        return false;
-    }
-
-    const formattedMsg = formatManualPostMessage(post, template);
-    const chunks = splitMessage(formattedMsg, imageUrl ? 1024 : 4096, 4096);
-
-    const publishedIds: string[] = [];
-    let successCount = 0;
-
-    for (const channelId of selectedChannels) {
-        console.log(chalk.gray(`Publishing to ${channelId}...`));
-        try {
-            const baseUrl = `https://api.telegram.org/bot${botToken}`;
-            let firstMsgId = '';
-            if (imageUrl) {
-                const response = await axios.post(`${baseUrl}/sendPhoto`, {
-                    chat_id: channelId,
-                    photo: imageUrl,
-                    caption: chunks[0],
-                    parse_mode: 'MarkdownV2'
-                }, { timeout: 15000 });
-                firstMsgId = response.data?.result?.message_id?.toString() || '';
-            } else {
-                const response = await axios.post(`${baseUrl}/sendMessage`, {
-                    chat_id: channelId,
-                    text: chunks[0],
-                    parse_mode: 'MarkdownV2'
-                }, { timeout: 15000 });
-                firstMsgId = response.data?.result?.message_id?.toString() || '';
-            }
-
-            if (firstMsgId) {
-                publishedIds.push(firstMsgId);
-            }
-
-            for (let i = 1; i < chunks.length; i++) {
-                const response = await axios.post(`${baseUrl}/sendMessage`, {
-                    chat_id: channelId,
-                    text: chunks[i],
-                    parse_mode: 'MarkdownV2',
-                    reply_to_message_id: firstMsgId ? parseInt(firstMsgId, 10) : undefined
-                }, { timeout: 15000 });
-                const subId = response.data?.result?.message_id?.toString() || '';
-                if (subId) {
-                    publishedIds.push(subId);
-                }
-            }
-
-            console.log(chalk.green(`✔ Published successfully to ${channelId}`));
-            successCount++;
-        } catch (err: any) {
-            const errMsg = err.response?.data?.description || err.message || err;
-            console.error(chalk.red(`✗ Failed to publish to ${channelId}: ${errMsg}`));
-        }
-    }
-
-    if (successCount > 0) {
-        const manualPost: ManualPost = {
-            id,
-            createdAt,
-            updatedAt: new Date().toISOString(),
-            rawInput,
-            formattedPost: post,
-            provider: process.env.AI_PROVIDER || 'gemini',
-            model: process.env.AI_PROVIDER === 'openrouter' ? (process.env.OPENROUTER_MODEL || '') : (process.env.GEMINI_MODEL || ''),
-            published: true,
-            telegramMessageId: publishedIds,
-            telegramChannel: selectedChannels,
-            source: post.source,
-            sourceUrl: post.url,
-            imageUrl: imageUrl || undefined,
-            tags: post.tags
-        };
-        saveManualPost(manualPost);
-        console.log(chalk.green('\n✔ Published successfully'));
-        return true;
-    } else {
-        console.log(chalk.red('\n✗ Publishing failed for all channels. Returning to Preview.'));
         return false;
     }
 }
 
 /**
  * Executes the entire manual publishing pipeline using a Finite State Machine.
- * Interacts with the user entirely using line-by-line streaming, preventing API clashes.
+ * Interacts with the user entirely using await rl.question(), eliminating event clashing.
  */
 export async function runInteractiveFSM(config: FSMConfig): Promise<void> {
     const defaultTemplate = process.env.DEFAULT_TEMPLATE || 'update';
     
-    let currentState: 'CollectInput' | 'Generating' | 'GeneratingErrorRecover' | 'Preview' | 'Editing' | 'EditingField' | 'Publishing' | 'Completed' | 'Cancelled' | 'WriteCollectFields' = config.initialState;
+    let currentState: 'CollectInput' | 'Generating' | 'Preview' | 'Editing' | 'Publishing' | 'Completed' | 'Cancelled' = config.initialState;
     let rawInput = config.rawInput || '';
     let imageUrl = config.imageUrl || '';
     let post = config.post || { headline: '', body: '', source: '', url: '', tags: [] };
@@ -464,306 +323,316 @@ export async function runInteractiveFSM(config: FSMConfig): Promise<void> {
     const id = config.existingPostId || `post_${Date.now()}`;
     const createdAt = new Date().toISOString();
 
-    const multilineLines: string[] = [];
-    let editFieldIndex: number | null = null;
-    let writeFieldIndex = 0;
-    const writeFields = {
-        headline: '',
-        summary: '',
-        sourceName: '',
-        sourceUrl: '',
-        imageUrl: '',
-        location: '',
-        tagsInput: '',
-        priority: 'Normal',
-        additionalNotes: ''
-    };
-
     const rl = getRl();
 
-    printDebugInfo(rl);
-
-    // Initial state setup checks
-    if (currentState === 'Generating') {
-        currentState = await handleGeneratingState(rawInput, style, template, imageUrl, post);
-    } else if (currentState === 'Preview') {
-        renderPreview(post, template, imageUrl, draftOnly, id, createdAt, rawInput);
-        if (draftOnly) {
-            currentState = 'Completed';
-        }
-    } else if (currentState === 'Publishing') {
-        renderPublishingPrompt();
-    } else if (currentState === 'WriteCollectFields') {
-        console.log('Headline: ');
-    } else if (currentState === 'CollectInput') {
-        if (!isatty(0)) {
-            // Piped data: read entirely to EOF immediately and transition
-            rawInput = await new Promise((resolve) => {
-                let data = '';
-                process.stdin.setEncoding('utf-8');
-                const onData = (chunk: string) => { data += chunk; };
-                process.stdin.on('data', onData);
-                process.stdin.once('end', () => {
-                    process.stdin.off('data', onData);
-                    resolve(data);
-                });
-            });
-
-            if (!rawInput.trim()) {
-                console.log(chalk.yellow('No input provided.'));
-                currentState = 'Cancelled';
-            } else {
-                currentState = await handleGeneratingState(rawInput, style, template, imageUrl, post);
-                if (currentState === 'Preview') {
-                    renderPreview(post, template, imageUrl, draftOnly, id, createdAt, rawInput);
-                    if (draftOnly) {
-                        currentState = 'Completed';
-                    }
-                }
-            }
-        } else {
-            renderCollectInputInstructions();
-        }
-    }
-
-    if ((currentState as string) === 'Completed' || (currentState as string) === 'Cancelled') {
-        return;
-    }
-
-    // Stream lines continuously from TTY
-    for await (const line of rl) {
-        printDebugInfo(rl);
-        const trimmed = line.trim();
-
-        if (currentState === 'CollectInput') {
-            if (trimmed === 'END') {
-                rawInput = multilineLines.join('\n');
-                if (!rawInput.trim()) {
-                    console.log(chalk.yellow('No input provided.'));
+    while (currentState !== 'Completed' && currentState !== 'Cancelled') {
+        switch (currentState) {
+            case 'CollectInput': {
+                const collected = await collectMultilineInput(currentState);
+                if (collected === null) {
                     currentState = 'Cancelled';
+                    console.log(chalk.yellow('Cancelled.'));
                     break;
                 }
-                currentState = await handleGeneratingState(rawInput, style, template, imageUrl, post);
-                if (currentState === 'Preview') {
-                    renderPreview(post, template, imageUrl, draftOnly, id, createdAt, rawInput);
-                    if (draftOnly) {
-                        currentState = 'Completed';
-                        break;
-                    }
+                rawInput = collected;
+                if (!rawInput.trim()) {
+                    currentState = 'Cancelled';
+                    console.log(chalk.yellow('No input provided.'));
+                    break;
                 }
-            } else if (trimmed === 'CANCEL') {
-                currentState = 'Cancelled';
-                console.log(chalk.yellow('Cancelled.'));
+                currentState = 'Generating';
                 break;
-            } else {
-                multilineLines.push(line);
             }
-        } 
-        
-        else if (currentState === 'WriteCollectFields') {
-            if (writeFieldIndex === 0) {
-                writeFields.headline = trimmed;
-                writeFieldIndex = 1;
-                console.log('Summary/Body: ');
-            } else if (writeFieldIndex === 1) {
-                writeFields.summary = trimmed;
-                writeFieldIndex = 2;
-                console.log('Source Name: ');
-            } else if (writeFieldIndex === 2) {
-                writeFields.sourceName = trimmed;
-                writeFieldIndex = 3;
-                console.log('Source URL: ');
-            } else if (writeFieldIndex === 3) {
-                writeFields.sourceUrl = trimmed;
-                writeFieldIndex = 4;
-                console.log('Image URL (optional): ');
-            } else if (writeFieldIndex === 4) {
-                writeFields.imageUrl = trimmed;
-                writeFieldIndex = 5;
-                console.log('Location (optional): ');
-            } else if (writeFieldIndex === 5) {
-                writeFields.location = trimmed;
-                writeFieldIndex = 6;
-                console.log('Tags (optional, comma-separated): ');
-            } else if (writeFieldIndex === 6) {
-                writeFields.tagsInput = trimmed;
-                writeFieldIndex = 7;
-                console.log('Priority (optional, e.g. High/Normal) [Normal]: ');
-            } else if (writeFieldIndex === 7) {
-                writeFields.priority = trimmed || 'Normal';
-                writeFieldIndex = 8;
-                console.log('Additional Notes (optional): ');
-            } else if (writeFieldIndex === 8) {
-                writeFields.additionalNotes = trimmed;
 
-                const tags = writeFields.tagsInput.split(',').map(t => t.trim()).filter(Boolean);
+            case 'Generating': {
+                const configCheck = validateAIConfig();
+                if (!configCheck.valid) {
+                    console.error(chalk.red(`\n✗ Configuration Error: ${configCheck.error}`));
+                    
+                    console.log('\nAI formatting failed. Choose an option:');
+                    console.log('1. Retry AI');
+                    console.log('2. Edit manually');
+                    console.log('3. Publish raw');
+                    console.log('4. Cancel');
 
-                rawInput = `Headline: ${writeFields.headline}\n`;
-                if (writeFields.summary) rawInput += `Summary: ${writeFields.summary}\n`;
-                if (writeFields.sourceName) rawInput += `Source: ${writeFields.sourceName}\n`;
-                if (writeFields.sourceUrl) rawInput += `Source URL: ${writeFields.sourceUrl}\n`;
-                if (writeFields.location) rawInput += `Location: ${writeFields.location}\n`;
-                if (writeFields.priority) rawInput += `Priority: ${writeFields.priority}\n`;
-                if (writeFields.additionalNotes) rawInput += `Additional Notes: ${writeFields.additionalNotes}\n`;
+                    printDetailedDebugInfo(currentState, rl);
+                    const choice = (await rl.question('Choose option [1-4]: ')).trim();
+                    if (choice === '1') {
+                        // stays in Generating
+                    } else if (choice === '2') {
+                        post = { headline: 'Draft Headline', body: rawInput, source: '', url: '', tags: [] };
+                        currentState = 'Editing';
+                    } else if (choice === '3') {
+                        post = { headline: 'Raw Update', body: rawInput, source: '', url: '', tags: [] };
+                        currentState = 'Preview';
+                    } else {
+                        currentState = 'Cancelled';
+                        console.log(chalk.yellow('Cancelled.'));
+                    }
+                    break;
+                }
 
-                imageUrl = writeFields.imageUrl;
-                post = {
-                    headline: writeFields.headline,
-                    body: writeFields.summary,
-                    source: writeFields.sourceName,
-                    url: writeFields.sourceUrl,
-                    tags
-                };
+                const success = await handleGeneratingState(rawInput, style, template, post);
+                if (success) {
+                    currentState = 'Preview';
+                } else {
+                    console.log('\nAI formatting failed. Choose an option:');
+                    console.log('1. Retry AI');
+                    console.log('2. Edit manually');
+                    console.log('3. Publish raw');
+                    console.log('4. Cancel');
 
-                currentState = await handleGeneratingState(rawInput, style, template, imageUrl, post);
-                if (currentState === 'Preview') {
-                    renderPreview(post, template, imageUrl, draftOnly, id, createdAt, rawInput);
-                    if (draftOnly) {
-                        currentState = 'Completed';
-                        break;
+                    printDetailedDebugInfo(currentState, rl);
+                    const choice = (await rl.question('Choose option [1-4]: ')).trim();
+                    if (choice === '1') {
+                        // stays in Generating
+                    } else if (choice === '2') {
+                        post = { headline: 'Draft Headline', body: rawInput, source: '', url: '', tags: [] };
+                        currentState = 'Editing';
+                    } else if (choice === '3') {
+                        post = { headline: 'Raw Update', body: rawInput, source: '', url: '', tags: [] };
+                        currentState = 'Preview';
+                    } else {
+                        currentState = 'Cancelled';
+                        console.log(chalk.yellow('Cancelled.'));
                     }
                 }
+                break;
             }
-        }
 
-        else if (currentState === 'GeneratingErrorRecover') {
-            if (trimmed === '1') {
-                currentState = await handleGeneratingState(rawInput, style, template, imageUrl, post);
-                if (currentState === 'Preview') {
-                    renderPreview(post, template, imageUrl, draftOnly, id, createdAt, rawInput);
-                    if (draftOnly) {
-                        currentState = 'Completed';
-                        break;
-                    }
-                }
-            } else if (trimmed === '2') {
-                post = { headline: 'Draft Headline', body: rawInput, source: '', url: '', tags: [] };
-                currentState = 'Editing';
-                renderEditingMenu();
-            } else if (trimmed === '3') {
-                post = { headline: 'Raw Update', body: rawInput, source: '', url: '', tags: [] };
-                currentState = 'Preview';
+            case 'Preview': {
                 renderPreview(post, template, imageUrl, draftOnly, id, createdAt, rawInput);
                 if (draftOnly) {
                     currentState = 'Completed';
                     break;
                 }
-            } else if (trimmed === '4') {
-                currentState = 'Cancelled';
-                console.log(chalk.yellow('Cancelled.'));
-                break;
-            } else {
-                console.log(chalk.red('✗ Invalid choice. Choose option [1-4]:'));
-            }
-        }
 
-        else if (currentState === 'Preview') {
-            const choice = trimmed.toUpperCase();
-            if (choice === 'P') {
-                currentState = 'Publishing';
-                renderPublishingPrompt();
-            } else if (choice === 'E') {
-                currentState = 'Editing';
-                renderEditingMenu();
-            } else if (choice === 'R') {
-                currentState = await handleGeneratingState(rawInput, style, template, imageUrl, post);
-                if (currentState === 'Preview') {
-                    renderPreview(post, template, imageUrl, draftOnly, id, createdAt, rawInput);
-                    if (draftOnly) {
-                        currentState = 'Completed';
-                        break;
-                    }
+                printDetailedDebugInfo(currentState, rl);
+                const choice = (await rl.question('Choose action [P, E, R, C]: ')).trim().toUpperCase();
+
+                if (choice === 'P') {
+                    currentState = 'Publishing';
+                } else if (choice === 'E') {
+                    currentState = 'Editing';
+                } else if (choice === 'R') {
+                    currentState = 'Generating';
+                } else if (choice === 'C') {
+                    const manualPost: ManualPost = {
+                        id,
+                        createdAt,
+                        updatedAt: new Date().toISOString(),
+                        rawInput,
+                        formattedPost: post,
+                        provider: process.env.AI_PROVIDER || 'gemini',
+                        model: process.env.AI_PROVIDER === 'openrouter' ? (process.env.OPENROUTER_MODEL || '') : (process.env.GEMINI_MODEL || ''),
+                        published: false,
+                        source: post.source,
+                        sourceUrl: post.url,
+                        imageUrl: imageUrl || undefined,
+                        tags: post.tags
+                    };
+                    saveManualPost(manualPost);
+                    console.log(chalk.yellow(`\nCancelled. Draft saved as ID: ${id}`));
+                    currentState = 'Cancelled';
                 }
-            } else if (choice === 'C') {
-                saveDraftBackup(id, createdAt, rawInput, post, imageUrl);
-                currentState = 'Cancelled';
                 break;
-            } else {
-                console.log(chalk.red('✗ Invalid action. Please enter P, E, R, or C.'));
-                console.log('Choose action [P, E, R, C]: ');
             }
-        }
 
-        else if (currentState === 'Editing') {
-            if (trimmed === '1') {
-                editFieldIndex = 1;
-                currentState = 'EditingField';
-                console.log(`Current Headline: "${post.headline}"`);
-                console.log('Enter New Headline: ');
-            } else if (trimmed === '2') {
-                editFieldIndex = 2;
-                currentState = 'EditingField';
-                console.log(`Current Body: "${post.body}"`);
-                console.log('Enter New Body: ');
-            } else if (trimmed === '3') {
-                editFieldIndex = 3;
-                currentState = 'EditingField';
-                console.log(`Current Source: "${post.source}"`);
-                console.log('Enter New Source: ');
-            } else if (trimmed === '4') {
-                editFieldIndex = 4;
-                currentState = 'EditingField';
-                console.log(`Current URL: "${post.url}"`);
-                console.log('Enter New URL: ');
-            } else if (trimmed === '5') {
-                editFieldIndex = 5;
-                currentState = 'EditingField';
-                console.log(`Current Tags: "${post.tags.join(', ')}"`);
-                console.log('Enter New Tags (comma-separated): ');
-            } else if (trimmed === '6') {
-                currentState = 'Preview';
-                renderPreview(post, template, imageUrl, draftOnly, id, createdAt, rawInput);
-                if (draftOnly) {
-                    currentState = 'Completed';
+            case 'Editing': {
+                console.log('\nEdit Options:');
+                console.log('1. Edit headline');
+                console.log('2. Edit body');
+                console.log('3. Edit source');
+                console.log('4. Edit URL');
+                console.log('5. Edit tags');
+                console.log('6. Done (Back to Preview)');
+
+                printDetailedDebugInfo(currentState, rl);
+                const choice = (await rl.question('Choose option [1-6]: ')).trim();
+
+                if (choice === '1') {
+                    console.log(`Current Headline: "${post.headline}"`);
+                    printDetailedDebugInfo(currentState, rl);
+                    post.headline = await rl.question('Enter New Headline: ');
+                } else if (choice === '2') {
+                    console.log(`Current Body: "${post.body}"`);
+                    printDetailedDebugInfo(currentState, rl);
+                    post.body = await rl.question('Enter New Body: ');
+                } else if (choice === '3') {
+                    console.log(`Current Source: "${post.source}"`);
+                    printDetailedDebugInfo(currentState, rl);
+                    post.source = await rl.question('Enter New Source: ');
+                } else if (choice === '4') {
+                    console.log(`Current URL: "${post.url}"`);
+                    printDetailedDebugInfo(currentState, rl);
+                    post.url = await rl.question('Enter New URL: ');
+                } else if (choice === '5') {
+                    console.log(`Current Tags: "${post.tags.join(', ')}"`);
+                    printDetailedDebugInfo(currentState, rl);
+                    const tagsInput = await rl.question('Enter New Tags (comma-separated): ');
+                    post.tags = tagsInput.split(',').map(t => t.trim()).filter(Boolean);
+                } else if (choice === '6') {
+                    currentState = 'Preview';
+                }
+                break;
+            }
+
+            case 'Publishing': {
+                const botToken = process.env.BOT_TOKEN;
+                const channelsEnv = process.env.CHANNELS;
+
+                if (!botToken || !channelsEnv) {
+                    console.error(chalk.red('✗ Error: Telegram bot config (BOT_TOKEN, CHANNELS) missing in .env.'));
+                    currentState = 'Preview';
                     break;
                 }
-            } else {
-                console.log(chalk.red('✗ Invalid choice. Please enter 1-6.'));
-                renderEditingMenu();
-            }
-        }
 
-        else if (currentState === 'EditingField') {
-            if (editFieldIndex === 1) {
-                post.headline = line; // preserve whitespace for inputs
-            } else if (editFieldIndex === 2) {
-                post.body = line;
-            } else if (editFieldIndex === 3) {
-                post.source = line;
-            } else if (editFieldIndex === 4) {
-                post.url = line;
-            } else if (editFieldIndex === 5) {
-                post.tags = trimmed.split(',').map(t => t.trim()).filter(Boolean);
-            }
-            editFieldIndex = null;
-            currentState = 'Editing';
-            renderEditingMenu();
-        }
+                const channels = channelsEnv.split(',').map(c => c.trim()).filter(Boolean);
 
-        else if (currentState === 'Publishing') {
-            const success = await handlePublishingState(post, template, imageUrl, trimmed, id, createdAt, rawInput);
-            if (success) {
-                currentState = 'Completed';
+                console.log(chalk.bold('\nDestination Channels:'));
+                channels.forEach((ch, idx) => {
+                    console.log(`${idx + 1}. ${ch}`);
+                });
+                console.log(`${channels.length + 1}. All Channels`);
+
+                printDetailedDebugInfo(currentState, rl);
+                const selection = (await rl.question(`Publish to [1-${channels.length + 1}]: `)).trim();
+                const selectedChannels: string[] = [];
+
+                const parsedSelection = parseInt(selection, 10);
+                if (isNaN(parsedSelection) || parsedSelection === channels.length + 1) {
+                    selectedChannels.push(...channels);
+                } else if (parsedSelection >= 1 && parsedSelection <= channels.length) {
+                    selectedChannels.push(channels[parsedSelection - 1]);
+                } else {
+                    console.log(chalk.red('✗ Invalid selection.'));
+                    currentState = 'Preview';
+                    break;
+                }
+
+                const formattedMsg = formatManualPostMessage(post, template);
+                const chunks = splitMessage(formattedMsg, imageUrl ? 1024 : 4096, 4096);
+
+                const publishedIds: string[] = [];
+                let successCount = 0;
+
+                for (const channelId of selectedChannels) {
+                    console.log(chalk.gray(`Publishing to ${channelId}...`));
+                    try {
+                        const baseUrl = `https://api.telegram.org/bot${botToken}`;
+                        let firstMsgId = '';
+                        if (imageUrl) {
+                            const response = await axios.post(`${baseUrl}/sendPhoto`, {
+                                chat_id: channelId,
+                                photo: imageUrl,
+                                caption: chunks[0],
+                                parse_mode: 'MarkdownV2'
+                            }, { timeout: 15000 });
+                            firstMsgId = response.data?.result?.message_id?.toString() || '';
+                        } else {
+                            const response = await axios.post(`${baseUrl}/sendMessage`, {
+                                chat_id: channelId,
+                                text: chunks[0],
+                                parse_mode: 'MarkdownV2'
+                            }, { timeout: 15000 });
+                            firstMsgId = response.data?.result?.message_id?.toString() || '';
+                        }
+
+                        if (firstMsgId) {
+                            publishedIds.push(firstMsgId);
+                        }
+
+                        for (let i = 1; i < chunks.length; i++) {
+                            const response = await axios.post(`${baseUrl}/sendMessage`, {
+                                chat_id: channelId,
+                                text: chunks[i],
+                                parse_mode: 'MarkdownV2',
+                                reply_to_message_id: firstMsgId ? parseInt(firstMsgId, 10) : undefined
+                            }, { timeout: 15000 });
+                            const subId = response.data?.result?.message_id?.toString() || '';
+                            if (subId) {
+                                publishedIds.push(subId);
+                            }
+                        }
+
+                        console.log(chalk.green(`✔ Published successfully to ${channelId}`));
+                        successCount++;
+                    } catch (err: any) {
+                        const errMsg = err.response?.data?.description || err.message || err;
+                        console.error(chalk.red(`✗ Failed to publish to ${channelId}: ${errMsg}`));
+                    }
+                }
+
+                if (successCount > 0) {
+                    const manualPost: ManualPost = {
+                        id,
+                        createdAt,
+                        updatedAt: new Date().toISOString(),
+                        rawInput,
+                        formattedPost: post,
+                        provider: process.env.AI_PROVIDER || 'gemini',
+                        model: process.env.AI_PROVIDER === 'openrouter' ? (process.env.OPENROUTER_MODEL || '') : (process.env.GEMINI_MODEL || ''),
+                        published: true,
+                        telegramMessageId: publishedIds,
+                        telegramChannel: selectedChannels,
+                        source: post.source,
+                        sourceUrl: post.url,
+                        imageUrl: imageUrl || undefined,
+                        tags: post.tags
+                    };
+                    saveManualPost(manualPost);
+                    console.log(chalk.green('\n✔ Published successfully'));
+                    currentState = 'Completed';
+                } else {
+                    console.log(chalk.red('\n✗ Publishing failed for all channels. Returning to Preview.'));
+                    currentState = 'Preview';
+                }
                 break;
-            } else {
-                currentState = 'Preview';
-                renderPreview(post, template, imageUrl, draftOnly, id, createdAt, rawInput);
             }
-        }
-
-        if ((currentState as string) === 'Completed' || (currentState as string) === 'Cancelled') {
-            break;
         }
     }
 }
 
 export async function runWrite(): Promise<void> {
+    const rl = getRl();
     try {
         console.log(chalk.bold('Interactive Manual Post Builder'));
         console.log(chalk.gray('Press Enter to skip any field.\n'));
 
+        printDetailedDebugInfo('WritePrompt', rl);
+        const headline = await rl.question('Headline: ');
+        printDetailedDebugInfo('WritePrompt', rl);
+        const summary = await rl.question('Summary/Body: ');
+        printDetailedDebugInfo('WritePrompt', rl);
+        const sourceName = await rl.question('Source Name: ');
+        printDetailedDebugInfo('WritePrompt', rl);
+        const sourceUrl = await rl.question('Source URL: ');
+        printDetailedDebugInfo('WritePrompt', rl);
+        const imageUrl = await rl.question('Image URL (optional): ');
+        printDetailedDebugInfo('WritePrompt', rl);
+        const location = await rl.question('Location (optional): ');
+        printDetailedDebugInfo('WritePrompt', rl);
+        const tagsInput = await rl.question('Tags (optional, comma-separated): ');
+        printDetailedDebugInfo('WritePrompt', rl);
+        const priority = await rl.question('Priority (optional, e.g. High/Normal) [Normal]: ');
+        printDetailedDebugInfo('WritePrompt', rl);
+        const additionalNotes = await rl.question('Additional Notes (optional): ');
+
+        const tags = tagsInput.split(',').map(t => t.trim()).filter(Boolean);
+
+        let rawInput = `Headline: ${headline}\n`;
+        if (summary) rawInput += `Summary: ${summary}\n`;
+        if (sourceName) rawInput += `Source: ${sourceName}\n`;
+        if (sourceUrl) rawInput += `Source URL: ${sourceUrl}\n`;
+        if (location) rawInput += `Location: ${location}\n`;
+        if (priority) rawInput += `Priority: ${priority || 'Normal'}\n`;
+        if (additionalNotes) rawInput += `Additional Notes: ${additionalNotes}\n`;
+
         await runInteractiveFSM({
-            initialState: 'WriteCollectFields'
+            initialState: 'Generating',
+            rawInput,
+            imageUrl,
+            post: { headline, body: summary, source: sourceName, url: sourceUrl, tags }
         });
     } finally {
         closeRl();
