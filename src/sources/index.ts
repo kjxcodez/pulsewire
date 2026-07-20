@@ -1,5 +1,5 @@
 import { NewsProvider } from '../types/news.js';
-import { RssProvider } from './rss.js';
+import { RssProvider } from '../providers/rss/index.js';
 
 /**
  * Returns list of active news providers initialized from the environment.

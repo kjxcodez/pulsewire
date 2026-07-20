@@ -1,6 +1,7 @@
 import axios from 'axios';
 import Parser from 'rss-parser';
-import { NewsItem, NewsProvider } from '../types/news.js';
+import { NewsItem } from '../../types/news.js';
+import { BaseProvider } from '../base.js';
 
 const parser = new Parser();
 
@@ -8,13 +9,10 @@ async function sleep(ms: number): Promise<void> {
     return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
-/**
- * Executes an HTTP GET request with retries and exponential backoff.
- */
 async function getWithRetry(url: string, retries = 2, delay = 1000): Promise<any> {
     try {
         return await axios.get(url, {
-            timeout: 10000, // 10s request timeout
+            timeout: 10000,
             headers: {
                 'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
                 'Accept': 'application/rss+xml, application/rdf+xml, application/atom+xml, application/xml, text/xml, */*'
@@ -30,27 +28,24 @@ async function getWithRetry(url: string, retries = 2, delay = 1000): Promise<any
     }
 }
 
-export class RssProvider implements NewsProvider {
+export class RssProvider extends BaseProvider {
     readonly name = 'RSS';
-    readonly stats = {
-        feedsChecked: 0,
-        errors: 0
-    };
     private feeds: string[];
 
     constructor(feeds: string[]) {
+        super();
         this.feeds = feeds;
     }
 
     async fetch(): Promise<NewsItem[]> {
         this.stats.feedsChecked = 0;
         this.stats.errors = 0;
-        
+
         const results: NewsItem[] = [];
         for (const url of this.feeds) {
             const trimmedUrl = url.trim();
             if (!trimmedUrl) continue;
-            
+
             const items = await this.fetchFeed(trimmedUrl);
             results.push(...items);
         }
@@ -86,25 +81,6 @@ export class RssProvider implements NewsProvider {
 
             const normalizedItems: NewsItem[] = [];
             for (const item of feed.items) {
-                const title = (item.title || '').trim();
-                const link = (item.link || item.guid || '').trim();
-
-                // Validate article: skip if title or link is missing
-                if (!title || !link) {
-                    this.stats.errors++;
-                    console.warn(`[Warning] Skipping malformed article (missing title or link) in feed: ${url}`);
-                    continue;
-                }
-
-                // Validate URL structure
-                try {
-                    new URL(link);
-                } catch {
-                    this.stats.errors++;
-                    console.warn(`[Warning] Skipping malformed article (invalid URL: "${link}") in feed: ${url}`);
-                    continue;
-                }
-
                 let image: string | undefined = undefined;
                 if (item.enclosure && item.enclosure.url) {
                     image = item.enclosure.url;
@@ -121,21 +97,22 @@ export class RssProvider implements NewsProvider {
                     }
                 }
 
-                let description = (item.contentSnippet || item.content || item.summary || '').trim();
-                description = description.replace(/<[^>]*>/g, ''); // strip HTML
-
                 const publishedAt = item.pubDate ? new Date(item.pubDate) : new Date();
-                const id = item.guid || link || title + publishedAt.getTime().toString();
 
-                normalizedItems.push({
-                    id,
-                    title,
-                    description,
-                    url: link,
+                // Validate and normalize via BaseProvider helper
+                const validated = this.validateArticle({
+                    id: item.guid,
+                    title: item.title || '',
+                    description: item.contentSnippet || item.content || item.summary || '',
+                    url: item.link || '',
                     image,
                     source: sourceName,
-                    publishedAt: isNaN(publishedAt.getTime()) ? new Date() : publishedAt,
+                    publishedAt: isNaN(publishedAt.getTime()) ? new Date() : publishedAt
                 });
+
+                if (validated) {
+                    normalizedItems.push(validated);
+                }
             }
 
             return normalizedItems;
