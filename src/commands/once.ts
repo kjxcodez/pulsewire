@@ -3,6 +3,8 @@ import { getProviders, aggregateNews } from '../sources/index.js';
 import { loadPostedUrls, savePostedUrl } from '../storage/posted.js';
 import { postNewsToAllChannels } from '../telegram/bot.js';
 
+const sleep = (ms: number) => new Promise(resolve => setTimeout(resolve, ms));
+
 export async function runOnce(): Promise<void> {
     const botToken = process.env.BOT_TOKEN;
     const channelsEnv = process.env.CHANNELS;
@@ -29,10 +31,12 @@ export async function runOnce(): Promise<void> {
     // Fetch news from all providers in parallel
     const { articles, providerStats, totalFetched, duplicatesRemoved } = await aggregateNews(providers);
 
-    // Print stats per provider
+    // Print stats per provider (only if they returned articles)
     for (const stat of providerStats) {
-        console.log(`${stat.name}`);
-        console.log(`${stat.count} articles\n`);
+        if (stat.count > 0) {
+            console.log(`${stat.name}`);
+            console.log(`${stat.count} articles\n`);
+        }
     }
 
     console.log(`Merged`);
@@ -81,6 +85,8 @@ export async function runOnce(): Promise<void> {
         if (postedToAny) {
             savePostedUrl(article.url);
             postedCount++;
+            // Sleep for 1.5 seconds between posts to prevent Telegram rate-limiting (429 Too Many Requests)
+            await sleep(1500);
         } else {
             skippedCount++;
         }
