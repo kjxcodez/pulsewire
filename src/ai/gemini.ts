@@ -55,31 +55,43 @@ export async function formatWithGemini(
     style: 'neutral' | 'brief' | 'detailed',
     template: string
 ): Promise<FormattedPost> {
-    const url = `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${apiKey}`;
+    const url = `https://generativelanguage.googleapis.com/v1beta/interactions`;
+    const header = {
+        "x-goog-api-key": apiKey,
+        "Content-Type": "application/json",
+    }
+
     const userPrompt = `Style: ${style}\nTemplate: ${template}\n\nInput notes/text to format:\n${rawInput}`;
 
-    const response = await axios.post(url, {
-        contents: [
-            {
-                role: 'user',
-                parts: [{ text: userPrompt }]
-            }
-        ],
-        systemInstruction: {
-            parts: [{ text: SYSTEM_PROMPT }]
-        },
-        generationConfig: {
-            responseMimeType: 'application/json'
-        }
-    }, { timeout: 20000 });
+    const body = {
+        model,
+        input: userPrompt,
+        system_instruction: SYSTEM_PROMPT
+    }
 
-    const text = response.data?.candidates?.[0]?.content?.parts?.[0]?.text;
+    const response = await axios.post(url, body, { headers: header, timeout: 20000 });
+
+    if (process.env.DEBUG === 'true') {
+        console.log('\nDEBUG Response Data:', JSON.stringify(response.data, null, 2));
+    }
+
+    const steps = response.data?.steps || [];
+    const modelOutputStep = steps.find((s: any) => s.type === 'model_output');
+    const text = modelOutputStep?.content?.[0]?.text || response.data?.output_text;
+
     if (!text) {
         throw new Error('Received empty response from Gemini API');
     }
 
+    let cleanText = text.trim();
+    if (cleanText.startsWith('```')) {
+        cleanText = cleanText.replace(/^```(?:json)?\n?/i, '');
+        cleanText = cleanText.replace(/\n?```$/, '');
+    }
+    cleanText = cleanText.trim();
+
     try {
-        return JSON.parse(text.trim()) as FormattedPost;
+        return JSON.parse(cleanText) as FormattedPost;
     } catch (err: any) {
         throw new Error(`Failed to parse JSON response from Gemini API: ${err.message}. Raw text: ${text}`);
     }

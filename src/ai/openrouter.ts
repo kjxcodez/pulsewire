@@ -48,7 +48,9 @@ export async function formatWithOpenRouter(
     style: 'neutral' | 'brief' | 'detailed',
     template: string
 ): Promise<FormattedPost> {
-    const url = 'https://openrouter.ai/api/v1/chat/completions';
+    const baseUrl = process.env.OPENROUTER_BASE_URL || 'https://openrouter.ai/api/v1';
+    const cleanBaseUrl = baseUrl.endsWith('/') ? baseUrl.slice(0, -1) : baseUrl;
+    const url = `${cleanBaseUrl}/chat/completions`;
     const userPrompt = `Style: ${style}\nTemplate: ${template}\n\nInput notes/text to format:\n${rawInput}`;
 
     const response = await axios.post(url, {
@@ -65,6 +67,10 @@ export async function formatWithOpenRouter(
         },
         timeout: 20000
     });
+
+    if (process.env.DEBUG === 'true') {
+        console.log('\nDEBUG Response Data:', JSON.stringify(response.data, null, 2));
+    }
 
     const text = response.data?.choices?.[0]?.message?.content;
     if (!text) {

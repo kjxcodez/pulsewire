@@ -6,7 +6,7 @@ import readline from 'readline/promises';
 import { stdin as input, stdout as output } from 'process';
 import { isatty } from 'tty';
 import axios from 'axios';
-import { formatTextWithAI, FormattedPost } from '../ai/client.js';
+import { formatTextWithAI, validateAIConfig, FormattedPost } from '../ai/client.js';
 import { loadManualPosts, saveManualPost, ManualPost } from '../storage/manual.js';
 import { escapeMarkdownV2 } from '../formatter/telegram.js';
 import { splitMessage } from '../formatter/splitter.js';
@@ -14,31 +14,20 @@ import { splitMessage } from '../formatter/splitter.js';
 let rlInstance: readline.Interface | null = null;
 
 /**
- * Returns a readline interface. If process.stdin EOF has been reached,
- * opens a stream to the system TTY device (CON on Windows, /dev/tty on Unix)
- * to continue reading user input.
+ * Returns a single, shared readline interface.
+ * Reuses the same instance across all prompts to avoid closing and reopening process.stdin,
+ * preventing CON open errors on Windows.
  */
-export function getRl(forceTty = false): readline.Interface {
-    if (forceTty) {
-        if (rlInstance) {
-            rlInstance.close();
-        }
-        try {
-            const ttyPath = process.platform === 'win32' ? 'CON' : '/dev/tty';
-            const ttyStream = fs.createReadStream(ttyPath);
-            rlInstance = readline.createInterface({ input: ttyStream, output: process.stdout });
-        } catch {
-            rlInstance = readline.createInterface({ input, output });
-        }
-        return rlInstance;
-    }
-
+export function getRl(): readline.Interface {
     if (!rlInstance) {
         rlInstance = readline.createInterface({ input, output });
     }
     return rlInstance;
 }
 
+/**
+ * Closes the shared readline interface. Called only when the command finishes.
+ */
 export function closeRl() {
     if (rlInstance) {
         rlInstance.close();
@@ -46,8 +35,8 @@ export function closeRl() {
     }
 }
 
-async function askQuestion(prompt: string, defaultValue = '', forceTty = false): Promise<string> {
-    const rl = getRl(forceTty);
+async function askQuestion(prompt: string, defaultValue = ''): Promise<string> {
+    const rl = getRl();
     const displayPrompt = defaultValue ? `${prompt} [${defaultValue}]: ` : `${prompt}: `;
     const answer = await rl.question(displayPrompt);
     return answer.trim() || defaultValue;
@@ -80,11 +69,11 @@ export function formatManualPostMessage(post: FormattedPost, template: string): 
 
 /**
  * Reads multi-line text from stdin. Handles both piped data and direct terminal input.
+ * In terminal mode, reads until 'END' or 'CANCEL' is input on a new line.
  */
-async function readStdin(): Promise<string> {
-    if (isatty(0)) {
+async function collectMultilineInput(): Promise<string | null> {
+    if (!isatty(0)) {
         return new Promise((resolve) => {
-            console.log(chalk.gray('(Type/Paste your text. Press Ctrl+D on macOS/Linux or Ctrl+Z on Windows to finish):'));
             let data = '';
             process.stdin.setEncoding('utf-8');
             const onData = (chunk: string) => { data += chunk; };
@@ -94,15 +83,174 @@ async function readStdin(): Promise<string> {
                 resolve(data);
             });
         });
+    }
+
+    console.log(chalk.bold('\nAI Publishing Assistant'));
+    console.log('Paste or type your update below.');
+    console.log('\nFinish by typing:\n' + chalk.green('END'));
+    console.log('Cancel by typing:\n' + chalk.red('CANCEL') + '\n');
+
+    const lines: string[] = [];
+    const rl = getRl();
+
+    return new Promise((resolve) => {
+        const onLine = (line: string) => {
+            const trimmed = line.trim();
+            if (trimmed === 'END') {
+                rl.off('line', onLine);
+                resolve(lines.join('\n'));
+            } else if (trimmed === 'CANCEL') {
+                rl.off('line', onLine);
+                resolve(null);
+            } else {
+                lines.push(line);
+            }
+        };
+        rl.on('line', onLine);
+    });
+}
+
+/**
+ * Logs a highly descriptive error summary for API failures, including debug status fields.
+ */
+export function logDetailedAIError(error: any) {
+    const provider = (process.env.AI_PROVIDER || 'gemini').toUpperCase();
+    const model = provider === 'OPENROUTER' 
+        ? (process.env.OPENROUTER_MODEL || 'google/gemini-2.5-flash')
+        : (process.env.GEMINI_MODEL || 'gemini-2.5-flash');
+
+    const statusCode = error.response?.status;
+    const errorBody = error.response?.data;
+    const isNetworkError = !error.response;
+
+    console.log(chalk.red(`\n✗ ${provider} returned ${statusCode || 'Error'}`));
+
+    if (isNetworkError) {
+        console.log(chalk.bold('\nReason:'));
+        if (error.code === 'ECONNABORTED') {
+            console.log('Connection timeout occurred. The request took longer than 20 seconds.');
+        } else if (error.code === 'ENOTFOUND' || error.code === 'EAI_AGAIN') {
+            console.log('DNS failure. Could not resolve provider host.');
+        } else {
+            console.log(`Network failure: ${error.message || error}`);
+        }
+        console.log(chalk.bold('\nSuggestion:'));
+        console.log('Please check your internet connection and verify the provider endpoint.');
+        return;
+    }
+
+    console.log(chalk.bold('\nReason:'));
+    let reason = 'API request failed';
+    let suggestion = 'Verify your environment configuration';
+
+    if (statusCode === 401) {
+        reason = 'Unauthorized. Invalid API Key.';
+        suggestion = `Check and verify your ${provider === 'GEMINI' ? 'GEMINI_API_KEY' : 'OPENROUTER_API_KEY'} in .env.`;
+    } else if (statusCode === 403) {
+        reason = 'Forbidden. The requested operation is blocked or the API is disabled.';
+        suggestion = 'Ensure your billing is active or the API has permission/enabled state in your developer console.';
+    } else if (statusCode === 404) {
+        reason = 'Model not found or wrong API endpoint.';
+        suggestion = provider === 'OPENROUTER'
+            ? 'Verify OPENROUTER_MODEL or OPENROUTER_BASE_URL (if customized).'
+            : 'Verify GEMINI_MODEL (e.g. gemini-2.5-flash).';
+    } else if (statusCode === 408) {
+        reason = 'Request Timeout.';
+        suggestion = 'The API server timed out processing the request. Try again.';
+    } else if (statusCode === 429) {
+        reason = 'Rate limit exceeded (Too Many Requests).';
+        suggestion = 'Wait a moment before retrying or upgrade your API plan.';
+    } else if (statusCode >= 500) {
+        reason = 'Internal server error from AI provider.';
+        suggestion = 'The provider server encountered an issue. Please try again later.';
+    }
+
+    console.log(reason);
+    console.log(chalk.bold('\nCurrent Model:'));
+    console.log(model);
+    console.log(chalk.bold('\nSuggestion:'));
+    console.log(suggestion);
+
+    // Provider Debug Mode
+    if (process.env.DEBUG === 'true') {
+        console.log(chalk.bold('\n--- DEBUG INFO ---'));
+        console.log(`Provider:     ${provider}`);
+        console.log(`Model:        ${model}`);
+        console.log(`Endpoint:     ${error.config?.url}`);
+        console.log(`Status Code:  ${statusCode}`);
+        console.log('Response Body:');
+        console.log(JSON.stringify(errorBody, null, 2));
+        console.log('------------------');
+    }
+}
+
+/**
+ * Unified workflow processor: runs the AI formatter and transitions to preview/editor.
+ */
+async function processAIFormattingWorkflow(
+    rawInput: string,
+    imageUrl: string,
+    style: 'neutral' | 'brief' | 'detailed',
+    template: string,
+    existingPostId?: string,
+    draftOnly = false
+): Promise<void> {
+    const provider = (process.env.AI_PROVIDER || 'gemini').toUpperCase();
+    const spinner = ora(`Sending to ${provider}...`).start();
+
+    try {
+        const result = await formatTextWithAI(rawInput, style, template);
+        spinner.succeed('AI formatting completed!');
+        await previewAndEditLoop(result.post, rawInput, imageUrl, style, template, existingPostId, draftOnly);
+    } catch (err: any) {
+        spinner.fail();
+        await handleAIFailure(rawInput, style, template, imageUrl, err, existingPostId, draftOnly);
+    }
+}
+
+/**
+ * Error recovery fallback options.
+ */
+async function handleAIFailure(
+    rawInput: string,
+    style: 'neutral' | 'brief' | 'detailed',
+    template: string,
+    imageUrl: string,
+    error: any,
+    existingPostId?: string,
+    draftOnly = false
+): Promise<void> {
+    logDetailedAIError(error);
+
+    console.log('\nAI formatting failed. Choose an option:');
+    console.log('1. Retry AI');
+    console.log('2. Edit manually');
+    console.log('3. Publish raw');
+    console.log('4. Cancel');
+
+    const choice = await askQuestion('Choose option [1-4]');
+    if (choice === '1') {
+        await processAIFormattingWorkflow(rawInput, imageUrl, style, template, existingPostId, draftOnly);
+    } else if (choice === '2') {
+        const manualPost: FormattedPost = {
+            headline: 'Draft Headline',
+            body: rawInput,
+            source: '',
+            url: '',
+            tags: []
+        };
+        await previewAndEditLoop(manualPost, rawInput, imageUrl, style, template, existingPostId, draftOnly);
+    } else if (choice === '3') {
+        const rawPost: FormattedPost = {
+            headline: 'Raw Update',
+            body: rawInput,
+            source: '',
+            url: '',
+            tags: []
+        };
+        await previewAndEditLoop(rawPost, rawInput, imageUrl, style, template, existingPostId, draftOnly);
     } else {
-        return new Promise((resolve) => {
-            let data = '';
-            process.stdin.setEncoding('utf-8');
-            process.stdin.on('data', (chunk) => { data += chunk; });
-            process.stdin.once('end', () => {
-                resolve(data);
-            });
-        });
+        console.log(chalk.yellow('\nCancelled.'));
     }
 }
 
@@ -130,7 +278,7 @@ async function publishFlow(
     });
     console.log(`${channels.length + 1}. All Channels`);
 
-    const selection = await askQuestion(`Publish to [1-${channels.length + 1}]`, `${channels.length + 1}`, true);
+    const selection = await askQuestion(`Publish to [1-${channels.length + 1}]`, `${channels.length + 1}`);
     const selectedChannels: string[] = [];
 
     const parsedSelection = parseInt(selection, 10);
@@ -225,7 +373,6 @@ async function previewAndEditLoop(
         console.log(chalk.bold('---------------------'));
 
         if (draftOnly) {
-            // If in draft mode, save and exit
             const manualPost: ManualPost = {
                 id,
                 createdAt,
@@ -256,19 +403,19 @@ async function previewAndEditLoop(
         console.log('8. Save as draft & Exit');
         console.log('9. Cancel & Delete');
 
-        const action = await askQuestion('Choose action [1-9]', '', true);
+        const action = await askQuestion('Choose action [1-9]');
 
         if (action === '1') {
-            post.headline = await askQuestion('New Headline', post.headline, true);
+            post.headline = await askQuestion('New Headline', post.headline);
         } else if (action === '2') {
             console.log(chalk.gray('(Editing Body: Enter new text below)'));
-            post.body = await askQuestion('New Body', post.body, true);
+            post.body = await askQuestion('New Body', post.body);
         } else if (action === '3') {
-            post.source = await askQuestion('New Source', post.source, true);
+            post.source = await askQuestion('New Source', post.source);
         } else if (action === '4') {
-            post.url = await askQuestion('New URL', post.url, true);
+            post.url = await askQuestion('New URL', post.url);
         } else if (action === '5') {
-            const tagsInput = await askQuestion('New Tags (comma-separated)', post.tags.join(', '), true);
+            const tagsInput = await askQuestion('New Tags (comma-separated)', post.tags.join(', '));
             post.tags = tagsInput.split(',').map(t => t.trim()).filter(Boolean);
         } else if (action === '6') {
             const spinner = ora('Regenerating formatting via AI...').start();
@@ -328,57 +475,16 @@ async function previewAndEditLoop(
 }
 
 /**
- * Handles fallback flows if AI formatting fails.
- */
-async function handleAIFailure(
-    rawInput: string,
-    style: 'neutral' | 'brief' | 'detailed',
-    template: string,
-    error: any
-): Promise<FormattedPost | null> {
-    console.error(chalk.red(`\n✗ AI formatting failed: ${error.message || error}`));
-    console.log('\nFallback Options:');
-    console.log('1. Retry formatting');
-    console.log('2. Edit manually (start with blank fields)');
-    console.log('3. Publish raw (use input text as body)');
-    console.log('4. Cancel');
-
-    const choice = await askQuestion('Choose option [1-4]', '', true);
-    if (choice === '1') {
-        const spinner = ora('Retrying AI formatting...').start();
-        try {
-            const result = await formatTextWithAI(rawInput, style, template);
-            spinner.succeed('AI formatting completed!');
-            return result.post;
-        } catch (err) {
-            spinner.fail();
-            return handleAIFailure(rawInput, style, template, err);
-        }
-    } else if (choice === '2') {
-        return {
-            headline: 'Draft Headline',
-            body: rawInput,
-            source: '',
-            url: '',
-            tags: []
-        };
-    } else if (choice === '3') {
-        return {
-            headline: 'Manual Update',
-            body: rawInput,
-            source: '',
-            url: '',
-            tags: []
-        };
-    }
-    return null;
-}
-
-/**
  * Commands Implementations
  */
 
 export async function runWrite(): Promise<void> {
+    const configCheck = validateAIConfig();
+    if (!configCheck.valid) {
+        console.error(chalk.red(`\n✗ Configuration Error: ${configCheck.error}`));
+        return;
+    }
+
     try {
         console.log(chalk.bold('Interactive Manual Post Builder'));
         console.log(chalk.gray('Press Enter to skip any field.\n'));
@@ -406,54 +512,48 @@ export async function runWrite(): Promise<void> {
         const style = 'neutral';
         const template = process.env.DEFAULT_TEMPLATE || 'update';
 
-        const spinner = ora('Formatting with AI...').start();
-        try {
-            const result = await formatTextWithAI(rawInput, style, template);
-            spinner.succeed('AI formatting completed!');
-            await previewAndEditLoop(result.post, rawInput, imageUrl, style, template);
-        } catch (err: any) {
-            spinner.fail();
-            const fallback = await handleAIFailure(rawInput, style, template, err);
-            if (fallback) {
-                await previewAndEditLoop(fallback, rawInput, imageUrl, style, template);
-            }
-        }
+        await processAIFormattingWorkflow(rawInput, imageUrl, style, template);
     } finally {
         closeRl();
     }
 }
 
 export async function runAI(options: { style?: string }): Promise<void> {
+    const configCheck = validateAIConfig();
+    if (!configCheck.valid) {
+        console.error(chalk.red(`\n✗ Configuration Error: ${configCheck.error}`));
+        return;
+    }
+
     try {
         const style = (options.style || 'neutral') as 'neutral' | 'brief' | 'detailed';
         const template = process.env.DEFAULT_TEMPLATE || 'update';
 
-        console.log(chalk.bold('AI Formatting Assistant'));
-        const rawInput = await readStdin();
+        const rawInput = await collectMultilineInput();
 
-        if (!rawInput.trim()) {
-            console.error(chalk.red('✗ Error: Input is empty.'));
+        if (rawInput === null) {
+            console.log(chalk.yellow('Cancelled.'));
             return;
         }
 
-        const spinner = ora('Formatting text with AI...').start();
-        try {
-            const result = await formatTextWithAI(rawInput, style, template);
-            spinner.succeed('AI formatting completed!');
-            await previewAndEditLoop(result.post, rawInput, '', style, template);
-        } catch (err: any) {
-            spinner.fail();
-            const fallback = await handleAIFailure(rawInput, style, template, err);
-            if (fallback) {
-                await previewAndEditLoop(fallback, rawInput, '', style, template);
-            }
+        if (!rawInput.trim()) {
+            console.log(chalk.yellow('No input provided.'));
+            return;
         }
+
+        await processAIFormattingWorkflow(rawInput, '', style, template);
     } finally {
         closeRl();
     }
 }
 
 export async function runPublish(filePath: string): Promise<void> {
+    const configCheck = validateAIConfig();
+    if (!configCheck.valid) {
+        console.error(chalk.red(`\n✗ Configuration Error: ${configCheck.error}`));
+        return;
+    }
+
     try {
         const template = process.env.DEFAULT_TEMPLATE || 'update';
 
@@ -469,25 +569,19 @@ export async function runPublish(filePath: string): Promise<void> {
         }
 
         const rawInput = fs.readFileSync(absolutePath, 'utf-8');
-        const spinner = ora(`Reading file and formatting with AI...`).start();
-
-        try {
-            const result = await formatTextWithAI(rawInput, 'neutral', template);
-            spinner.succeed('AI formatting completed!');
-            await previewAndEditLoop(result.post, rawInput, '', 'neutral', template);
-        } catch (err: any) {
-            spinner.fail();
-            const fallback = await handleAIFailure(rawInput, 'neutral', template, err);
-            if (fallback) {
-                await previewAndEditLoop(fallback, rawInput, '', 'neutral', template);
-            }
-        }
+        await processAIFormattingWorkflow(rawInput, '', 'neutral', template);
     } finally {
         closeRl();
     }
 }
 
 export async function runDraft(filePath?: string): Promise<void> {
+    const configCheck = validateAIConfig();
+    if (!configCheck.valid) {
+        console.error(chalk.red(`\n✗ Configuration Error: ${configCheck.error}`));
+        return;
+    }
+
     try {
         const template = process.env.DEFAULT_TEMPLATE || 'update';
         let rawInput = '';
@@ -500,30 +594,32 @@ export async function runDraft(filePath?: string): Promise<void> {
             }
             rawInput = fs.readFileSync(absolutePath, 'utf-8');
         } else {
-            console.log(chalk.bold('AI Draft Generator'));
-            rawInput = await readStdin();
+            const input = await collectMultilineInput();
+            if (input === null) {
+                console.log(chalk.yellow('Cancelled.'));
+                return;
+            }
+            rawInput = input;
         }
 
         if (!rawInput.trim()) {
-            console.error(chalk.red('✗ Error: Input is empty.'));
+            console.log(chalk.yellow('No input provided.'));
             return;
         }
 
-        const spinner = ora('Generating formatted draft...').start();
-        try {
-            const result = await formatTextWithAI(rawInput, 'neutral', template);
-            spinner.succeed('Draft generated!');
-            await previewAndEditLoop(result.post, rawInput, '', 'neutral', template, undefined, true);
-        } catch (err: any) {
-            spinner.fail();
-            console.error(chalk.red(`✗ AI Draft failed: ${err.message || err}`));
-        }
+        await processAIFormattingWorkflow(rawInput, '', 'neutral', template, undefined, true);
     } finally {
         closeRl();
     }
 }
 
 export async function runEdit(id: string): Promise<void> {
+    const configCheck = validateAIConfig();
+    if (!configCheck.valid) {
+        console.error(chalk.red(`\n✗ Configuration Error: ${configCheck.error}`));
+        return;
+    }
+
     try {
         const posts = loadManualPosts();
         const post = posts.find(p => p.id === id);
