@@ -69,7 +69,7 @@ export async function formatWithGemini(
         system_instruction: SYSTEM_PROMPT
     }
 
-    const response = await axios.post(url, body, { headers: header, timeout: 20000 });
+    const response = await axios.post(url, body, { headers: header});
 
     if (process.env.DEBUG === 'true') {
         console.log('\nDEBUG Response Data:', JSON.stringify(response.data, null, 2));

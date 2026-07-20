@@ -145,3 +145,70 @@ You can execute commands using `pnpm news <command>`:
   ```bash
   pnpm news clear
   ```
+
+---
+
+## Event-Aware News Fetching Pipeline
+
+The news fetching pipeline (`news once` and `news run`) operates as a highly targeted event monitoring system. Rather than blindly posting every news item, it applies strict time-range filters, matches keywords against an event profile, hashes attributes for cross-provider deduplication, and records structured execution histories.
+
+### 1. Fetch Modes
+Both `news once` and `news run` support the following options to control the monitored time range:
+- `--today`: Only fetch articles published today in the configured timezone (Default).
+- `--last <duration>`: Fetch articles published in the last X hours/minutes (e.g. `3h`, `45m`, `12h`).
+- `--since-last-run`: Fetch articles newer than the last successful execution.
+- `--around <time>`: Fetch articles published around a specific time (e.g. `10:30` or `2026-07-20 10:15`), within a window.
+- `--window <duration>`: Window range around `--around` time (default: `30m`, resulting in a `±30 minutes` filter).
+- `--from <time>` / `--to <time>`: Custom time range boundaries (e.g. `--from "09:00" --to "11:30"`).
+- `--all`: Fetch all articles (not recommended for production).
+
+### 2. Event Profile (`config/event.json`)
+The relevance filter uses the event profile in `config/event.json` to filter incoming news. It checks title, description, tags, categories, and source name (case-insensitively, avoiding partial-word false positives where practical).
+Example:
+```json
+{
+  "name": "Delhi Protest",
+  "description": "Monitoring updates related to the ongoing protest.",
+  "keywords": [
+    "protest",
+    "march",
+    "demonstration",
+    "metro",
+    "police",
+    "traffic",
+    "detention",
+    "statement"
+  ],
+  "excludedKeywords": [
+    "sports",
+    "stock market",
+    "cricket",
+    "weather",
+    "entertainment"
+  ]
+}
+```
+
+### 3. Run Reports & Cache (`runs/`)
+Every execution produces a summary JSON report in `runs/<timestamp>.json`, and stores raw fetched files per provider, filtered list, and published list under `runs/<timestamp>/`.
+Example report content:
+```json
+{
+  "id": "run_001",
+  "startedAt": "2026-07-20T10:15:00.000Z",
+  "completedAt": "2026-07-20T10:16:00.000Z",
+  "mode": "today",
+  "providers": ["RSS", "Google News"],
+  "articlesFetched": 52,
+  "articlesAfterTimeFilter": 21,
+  "articlesAfterKeywordFilter": 8,
+  "duplicatesRemoved": 4,
+  "published": 3,
+  "skipped": 5,
+  "errors": []
+}
+```
+
+### 4. Processed Cache (`data/processed.json`)
+Published posts are stored in `data/processed.json` with a multi-attribute SHA-256 fingerprint generated from canonical URLs, normalized titles, publication times, and sources, preventing duplicate publication across runs or providers.
+

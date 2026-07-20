@@ -26,15 +26,31 @@ program
 program
     .command('once')
     .description('Run one fetch and post cycle')
-    .action(async () => {
-        await runOnce();
+    .option('--today', 'Only fetch articles published today')
+    .option('--last <duration>', 'Fetch articles published in the last X hours/minutes (e.g. 3h, 45m)')
+    .option('--since-last-run', 'Only fetch articles newer than the previous successful execution')
+    .option('--around <time>', 'Fetch articles published around a specific time (e.g. 10:30, 10:15 AM)')
+    .option('--window <duration>', 'Time window for --around option (e.g. 30m, 1h)', '30m')
+    .option('--from <time>', 'Custom time range start time (e.g. 2026-07-20 08:00 or 08:00)')
+    .option('--to <time>', 'Custom time range end time (e.g. 2026-07-20 11:30 or 11:30)')
+    .option('--all', 'Fetch all articles')
+    .action(async (options) => {
+        await runOnce(options);
     });
 
 program
     .command('run')
     .description('Start the cron scheduler to run fetch cycles repeatedly')
-    .action(async () => {
-        await startCron();
+    .option('--today', 'Only fetch articles published today')
+    .option('--last <duration>', 'Fetch articles published in the last X hours/minutes (e.g. 3h, 45m)')
+    .option('--since-last-run', 'Only fetch articles newer than the previous successful execution')
+    .option('--around <time>', 'Fetch articles published around a specific time (e.g. 10:30, 10:15 AM)')
+    .option('--window <duration>', 'Time window for --around option (e.g. 30m, 1h)', '30m')
+    .option('--from <time>', 'Custom time range start time (e.g. 2026-07-20 08:00 or 08:00)')
+    .option('--to <time>', 'Custom time range end time (e.g. 2026-07-20 11:30 or 11:30)')
+    .option('--all', 'Fetch all articles')
+    .action(async (options) => {
+        await startCron(options);
     });
 
 program

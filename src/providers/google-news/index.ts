@@ -101,7 +101,9 @@ export function createGoogleNewsProvider(searches: string[]): NewsProvider {
                             source: 'Google News',
                             author: item.creator,
                             publishedAt: isNaN(publishedAt.getTime()) ? new Date() : publishedAt,
-                            tags: [trimmedQuery]
+                            tags: [trimmedQuery],
+                            priority: 'normal',
+                            providerReliability: 4
                         });
                     }
                 } catch (error: any) {

@@ -1,0 +1,21 @@
+{
+  "name": "Delhi Protest",
+  "description": "Monitoring updates related to the ongoing protest.",
+  "keywords": [
+    "protest",
+    "march",
+    "demonstration",
+    "metro",
+    "police",
+    "traffic",
+    "detention",
+    "statement"
+  ],
+  "excludedKeywords": [
+    "sports",
+    "stock market",
+    "cricket",
+    "weather",
+    "entertainment"
+  ]
+}

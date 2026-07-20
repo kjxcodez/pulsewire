@@ -8,6 +8,8 @@ export interface NewsItem {
     author?: string;
     publishedAt: Date;
     tags: string[];
+    priority?: 'breaking' | 'high' | 'normal' | 'low';
+    providerReliability?: number;
 }
 
 export interface NewsProvider {

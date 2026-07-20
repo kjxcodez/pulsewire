@@ -102,7 +102,9 @@ export function createRssProvider(feeds: string[]): NewsProvider {
                             publishedAt: isNaN(publishedAt.getTime()) ? new Date() : publishedAt,
                             tags: Array.isArray(item.categories)
                                 ? item.categories.map((c: any) => typeof c === 'string' ? c : c?._ || '')
-                                : []
+                                : [],
+                            priority: 'normal',
+                            providerReliability: 5
                         });
                     }
                 } catch (error: any) {

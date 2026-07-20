@@ -1,6 +1,6 @@
 import cron from 'node-cron';
 import chalk from 'chalk';
-import { runOnce } from './once.js';
+import { runOnce, FetchOptions } from './once.js';
 
 function getCronExpression(seconds: number): string {
     if (seconds <= 0) return '*/5 * * * *';
@@ -18,7 +18,7 @@ function getCronExpression(seconds: number): string {
     return `0 */${hours} * * *`; // every N hours
 }
 
-export async function startCron(): Promise<void> {
+export async function startCron(options: FetchOptions = {}): Promise<void> {
     const intervalSec = parseInt(process.env.POLL_INTERVAL || '300', 10);
     const cronExpression = getCronExpression(intervalSec);
 
@@ -27,10 +27,10 @@ export async function startCron(): Promise<void> {
 
     // Run once immediately on start
     console.log(chalk.gray('\nExecuting initial fetch cycle...'));
-    await runOnce();
+    await runOnce(options);
 
     cron.schedule(cronExpression, async () => {
         console.log(chalk.gray(`\n[${new Date().toLocaleTimeString()}] Executing scheduled fetch cycle...`));
-        await runOnce();
+        await runOnce(options);
     });
 }
