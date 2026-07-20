@@ -30,6 +30,13 @@ export async function runOnce(): Promise<void> {
         return;
     }
 
+    let feedsChecked = 0;
+    let articlesFetched = 0;
+    let newArticlesCount = 0;
+    let skippedDuplicates = 0;
+    let telegramPosts = 0;
+    let totalErrors = 0;
+
     const articles: NewsItem[] = [];
 
     for (const provider of providers) {
@@ -37,35 +44,55 @@ export async function runOnce(): Promise<void> {
         try {
             const providerArticles = await provider.fetch();
             articles.push(...providerArticles);
+            
+            articlesFetched += providerArticles.length;
+            if (provider.stats) {
+                feedsChecked += provider.stats.feedsChecked;
+                totalErrors += provider.stats.errors;
+            } else {
+                feedsChecked++;
+            }
+            
             spinner.succeed(`Loaded ${provider.name}`);
         } catch (err: any) {
+            totalErrors++;
             spinner.fail(`Failed to load ${provider.name}: ${err.message || err}`);
         }
     }
 
     const postedUrls = loadPostedUrls();
-    
-    // Sort articles by publication date ascending so we post the oldest first
-    const newArticles = articles
-        .filter(item => !postedUrls.has(item.url))
-        .sort((a, b) => a.publishedAt.getTime() - b.publishedAt.getTime());
+    const seenUrlsInRun = new Set<string>();
+    const toPost: NewsItem[] = [];
 
-    console.log(chalk.green(`✓ Found ${newArticles.length} new articles`));
-
-    if (newArticles.length === 0) {
-        return;
+    // Filter duplicates both from posted database and within the same execution
+    for (const article of articles) {
+        if (postedUrls.has(article.url) || seenUrlsInRun.has(article.url)) {
+            skippedDuplicates++;
+            continue;
+        }
+        seenUrlsInRun.add(article.url);
+        toPost.push(article);
     }
 
-    for (const article of newArticles) {
+    newArticlesCount = toPost.length;
+
+    console.log(chalk.green(`✓ Found ${newArticlesCount} new articles`));
+
+    // Sort to post oldest first
+    toPost.sort((a, b) => a.publishedAt.getTime() - b.publishedAt.getTime());
+
+    for (const article of toPost) {
         const postResults = await postNewsToAllChannels(botToken, channels, article);
         
         let postedToAny = false;
         for (const res of postResults) {
             if (res.success) {
                 console.log(chalk.green(`✓ Posted to ${res.channelId}`));
+                telegramPosts++;
                 postedToAny = true;
             } else {
                 console.log(chalk.red(`✗ Failed to post to ${res.channelId}`));
+                totalErrors++;
             }
         }
 
@@ -74,4 +101,16 @@ export async function runOnce(): Promise<void> {
             console.log(chalk.green('✓ Saved cache'));
         }
     }
+
+    // Print summary at the end of every run
+    console.log(chalk.bold('\n----------------------------------------'));
+    console.log(chalk.bold(' RUN SUMMARY'));
+    console.log(chalk.bold('----------------------------------------'));
+    console.log(`Feeds checked:      ${feedsChecked}`);
+    console.log(`Articles fetched:   ${articlesFetched}`);
+    console.log(`New articles:       ${newArticlesCount}`);
+    console.log(`Skipped duplicates: ${skippedDuplicates}`);
+    console.log(`Telegram posts:     ${telegramPosts}`);
+    console.log(`Errors:             ${totalErrors}`);
+    console.log(chalk.bold('----------------------------------------'));
 }

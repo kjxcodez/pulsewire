@@ -11,4 +11,8 @@ export interface NewsItem {
 export interface NewsProvider {
     name: string;
     fetch(): Promise<NewsItem[]>;
+    stats?: {
+        feedsChecked: number;
+        errors: number;
+    };
 }
