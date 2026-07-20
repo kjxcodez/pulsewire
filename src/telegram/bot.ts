@@ -15,7 +15,8 @@ export async function postToChannel(token: string, channelId: string, item: News
             await axios.post(`${baseUrl}/sendPhoto`, {
                 chat_id: channelId,
                 photo: item.image,
-                caption: caption
+                caption: caption,
+                parse_mode: 'MarkdownV2'
             }, { timeout: 10000 });
             return true;
         } catch (error: any) {
@@ -29,7 +30,8 @@ export async function postToChannel(token: string, channelId: string, item: News
         const text = formatTelegramMessage(item, 4096);
         await axios.post(`${baseUrl}/sendMessage`, {
             chat_id: channelId,
-            text: text
+            text: text,
+            parse_mode: 'MarkdownV2'
         }, { timeout: 10000 });
         return true;
     } catch (error: any) {
