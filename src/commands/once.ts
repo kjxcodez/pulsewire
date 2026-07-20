@@ -1,13 +1,13 @@
 import chalk from 'chalk';
 import ora from 'ora';
-import { fetchAllFeeds } from '../sources/rss.js';
+import { getActiveProviders } from '../sources/index.js';
 import { loadPostedUrls, savePostedUrl } from '../storage/posted.js';
 import { postNewsToAllChannels } from '../telegram/bot.js';
+import { NewsItem } from '../types/news.js';
 
 export async function runOnce(): Promise<void> {
     const botToken = process.env.BOT_TOKEN;
     const channelsEnv = process.env.CHANNELS;
-    const rssFeedsEnv = process.env.RSS_FEEDS;
 
     if (!botToken) {
         console.error(chalk.red('✗ Error: BOT_TOKEN is not configured in .env file.'));
@@ -24,19 +24,24 @@ export async function runOnce(): Promise<void> {
         return;
     }
 
-    const feeds = (rssFeedsEnv || '')
-        .split(',')
-        .map(f => f.trim())
-        .filter(Boolean);
-
-    if (feeds.length === 0) {
-        console.error(chalk.red('✗ Error: RSS_FEEDS is not configured in .env file.'));
+    const providers = getActiveProviders();
+    if (providers.length === 0) {
+        console.error(chalk.red('✗ Error: No active providers configured in .env file.'));
         return;
     }
 
-    const feedsSpinner = ora(`Loading ${feeds.length} feeds...`).start();
-    const articles = await fetchAllFeeds(feeds);
-    feedsSpinner.succeed(`Loaded ${feeds.length} feeds`);
+    const articles: NewsItem[] = [];
+
+    for (const provider of providers) {
+        const spinner = ora(`Loading ${provider.name} sources...`).start();
+        try {
+            const providerArticles = await provider.fetch();
+            articles.push(...providerArticles);
+            spinner.succeed(`Loaded ${provider.name}`);
+        } catch (err: any) {
+            spinner.fail(`Failed to load ${provider.name}: ${err.message || err}`);
+        }
+    }
 
     const postedUrls = loadPostedUrls();
     

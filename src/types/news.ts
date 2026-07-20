@@ -7,3 +7,8 @@ export interface NewsItem {
     source: string;
     publishedAt: Date;
 }
+
+export interface NewsProvider {
+    name: string;
+    fetch(): Promise<NewsItem[]>;
+}
