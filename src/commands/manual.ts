@@ -43,7 +43,33 @@ async function askQuestion(prompt: string, defaultValue = ''): Promise<string> {
 }
 
 /**
- * Formats the final manual post message using the specified layout template.
+ * Formats the preview of the post.
+ * Does NOT escape Markdown (it should resemble the final output on Telegram).
+ */
+export function formatPreviewMessage(post: FormattedPost, template: string): string {
+    const templateUpper = template.toUpperCase();
+    const titleLine = `🚨 *${templateUpper}*\n\n*${post.headline.trim()}*`;
+    const bodyLine = post.body.trim() ? `\n\n${post.body.trim()}` : '';
+    
+    let footer = '';
+    if (post.source.trim()) {
+        footer += `\n\n📰 *Source*\n${post.source.trim()}`;
+    }
+    if (post.url.trim()) {
+        footer += `\n\n🔗\n${post.url.trim()}`;
+    }
+    if (post.tags && post.tags.length > 0) {
+        const tagList = post.tags
+            .map(t => `#${t.trim().replace(/\s+/g, '')}`)
+            .join(' ');
+        footer += `\n\n${tagList}`;
+    }
+    
+    return `${titleLine}${bodyLine}${footer}`;
+}
+
+/**
+ * Formats the final manual post message for Telegram, escaping characters for MarkdownV2.
  */
 export function formatManualPostMessage(post: FormattedPost, template: string): string {
     const templateUpper = template.toUpperCase();
@@ -184,307 +210,326 @@ export function logDetailedAIError(error: any) {
     }
 }
 
-/**
- * Unified workflow processor: runs the AI formatter and transitions to preview/editor.
- */
-async function processAIFormattingWorkflow(
-    rawInput: string,
-    imageUrl: string,
-    style: 'neutral' | 'brief' | 'detailed',
-    template: string,
-    existingPostId?: string,
-    draftOnly = false
-): Promise<void> {
-    const provider = (process.env.AI_PROVIDER || 'gemini').toUpperCase();
-    const spinner = ora(`Sending to ${provider}...`).start();
-
-    try {
-        const result = await formatTextWithAI(rawInput, style, template);
-        spinner.succeed('AI formatting completed!');
-        await previewAndEditLoop(result.post, rawInput, imageUrl, style, template, existingPostId, draftOnly);
-    } catch (err: any) {
-        spinner.fail();
-        await handleAIFailure(rawInput, style, template, imageUrl, err, existingPostId, draftOnly);
-    }
+interface FSMConfig {
+    initialState: 'CollectInput' | 'Generating' | 'Preview' | 'Publishing';
+    rawInput?: string;
+    imageUrl?: string;
+    post?: FormattedPost;
+    style?: 'neutral' | 'brief' | 'detailed';
+    template?: string;
+    draftOnly?: boolean;
+    existingPostId?: string;
 }
 
 /**
- * Error recovery fallback options.
+ * Executes the entire manual publishing pipeline using a Finite State Machine.
  */
-async function handleAIFailure(
-    rawInput: string,
-    style: 'neutral' | 'brief' | 'detailed',
-    template: string,
-    imageUrl: string,
-    error: any,
-    existingPostId?: string,
-    draftOnly = false
-): Promise<void> {
-    logDetailedAIError(error);
-
-    console.log('\nAI formatting failed. Choose an option:');
-    console.log('1. Retry AI');
-    console.log('2. Edit manually');
-    console.log('3. Publish raw');
-    console.log('4. Cancel');
-
-    const choice = await askQuestion('Choose option [1-4]');
-    if (choice === '1') {
-        await processAIFormattingWorkflow(rawInput, imageUrl, style, template, existingPostId, draftOnly);
-    } else if (choice === '2') {
-        const manualPost: FormattedPost = {
-            headline: 'Draft Headline',
-            body: rawInput,
-            source: '',
-            url: '',
-            tags: []
-        };
-        await previewAndEditLoop(manualPost, rawInput, imageUrl, style, template, existingPostId, draftOnly);
-    } else if (choice === '3') {
-        const rawPost: FormattedPost = {
-            headline: 'Raw Update',
-            body: rawInput,
-            source: '',
-            url: '',
-            tags: []
-        };
-        await previewAndEditLoop(rawPost, rawInput, imageUrl, style, template, existingPostId, draftOnly);
-    } else {
-        console.log(chalk.yellow('\nCancelled.'));
-    }
-}
-
-/**
- * Publishes the formatted post to the chosen Telegram channels, handling thread splitting.
- */
-async function publishFlow(
-    post: FormattedPost,
-    imageUrl: string,
-    template: string
-): Promise<{ messageIds: string[]; channels: string[] } | null> {
-    const botToken = process.env.BOT_TOKEN;
-    const channelsEnv = process.env.CHANNELS;
-
-    if (!botToken || !channelsEnv) {
-        console.error(chalk.red('✗ Error: Telegram bot config (BOT_TOKEN, CHANNELS) missing in .env.'));
-        return null;
-    }
-
-    const channels = channelsEnv.split(',').map(c => c.trim()).filter(Boolean);
-
-    console.log(chalk.bold('\nDestination Channels:'));
-    channels.forEach((ch, idx) => {
-        console.log(`${idx + 1}. ${ch}`);
-    });
-    console.log(`${channels.length + 1}. All Channels`);
-
-    const selection = await askQuestion(`Publish to [1-${channels.length + 1}]`, `${channels.length + 1}`);
-    const selectedChannels: string[] = [];
-
-    const parsedSelection = parseInt(selection, 10);
-    if (isNaN(parsedSelection) || parsedSelection === channels.length + 1) {
-        selectedChannels.push(...channels);
-    } else if (parsedSelection >= 1 && parsedSelection <= channels.length) {
-        selectedChannels.push(channels[parsedSelection - 1]);
-    } else {
-        console.log(chalk.red('✗ Invalid selection. Aborting.'));
-        return null;
-    }
-
-    const formattedMsg = formatManualPostMessage(post, template);
-    const chunks = splitMessage(formattedMsg, imageUrl ? 1024 : 4096, 4096);
-
-    const spinner = ora('Publishing to Telegram...').start();
-    const publishedIds: string[] = [];
-
-    try {
-        const baseUrl = `https://api.telegram.org/bot${botToken}`;
-
-        for (const channelId of selectedChannels) {
-            let firstMsgId = '';
-            if (imageUrl) {
-                const response = await axios.post(`${baseUrl}/sendPhoto`, {
-                    chat_id: channelId,
-                    photo: imageUrl,
-                    caption: chunks[0],
-                    parse_mode: 'MarkdownV2'
-                }, { timeout: 15000 });
-                firstMsgId = response.data?.result?.message_id?.toString() || '';
-            } else {
-                const response = await axios.post(`${baseUrl}/sendMessage`, {
-                    chat_id: channelId,
-                    text: chunks[0],
-                    parse_mode: 'MarkdownV2'
-                }, { timeout: 15000 });
-                firstMsgId = response.data?.result?.message_id?.toString() || '';
-            }
-
-            if (firstMsgId) {
-                publishedIds.push(firstMsgId);
-            }
-
-            // Post subsequent chunks linked in a thread
-            for (let i = 1; i < chunks.length; i++) {
-                const response = await axios.post(`${baseUrl}/sendMessage`, {
-                    chat_id: channelId,
-                    text: chunks[i],
-                    parse_mode: 'MarkdownV2',
-                    reply_to_message_id: firstMsgId ? parseInt(firstMsgId, 10) : undefined
-                }, { timeout: 15000 });
-                const subId = response.data?.result?.message_id?.toString() || '';
-                if (subId) {
-                    publishedIds.push(subId);
-                }
-            }
-        }
-
-        spinner.succeed(`Published to ${selectedChannels.length} channel(s)!`);
-        return { messageIds: publishedIds, channels: selectedChannels };
-    } catch (err: any) {
-        const errMsg = err.response?.data?.description || err.message || err;
-        spinner.fail(`Failed to publish: ${errMsg}`);
-        return null;
-    }
-}
-
-/**
- * Interactive Preview/Editor loop.
- */
-async function previewAndEditLoop(
-    post: FormattedPost,
-    rawInput: string,
-    imageUrl: string,
-    style: 'neutral' | 'brief' | 'detailed',
-    template: string,
-    existingPostId?: string,
-    draftOnly = false
-): Promise<void> {
-    const id = existingPostId || `post_${Date.now()}`;
+export async function runInteractiveFSM(config: FSMConfig): Promise<void> {
+    const defaultTemplate = process.env.DEFAULT_TEMPLATE || 'update';
+    
+    let currentState: 'CollectInput' | 'Generating' | 'Preview' | 'Editing' | 'Publishing' | 'Completed' | 'Cancelled' = config.initialState;
+    let rawInput = config.rawInput || '';
+    let imageUrl = config.imageUrl || '';
+    let post = config.post || { headline: '', body: '', source: '', url: '', tags: [] };
+    let style = config.style || 'neutral';
+    let template = config.template || defaultTemplate;
+    const draftOnly = !!config.draftOnly;
+    const id = config.existingPostId || `post_${Date.now()}`;
     const createdAt = new Date().toISOString();
 
-    while (true) {
-        const formattedMsg = formatManualPostMessage(post, template);
-
-        console.log(chalk.bold('\n--- DRAFT PREVIEW ---'));
-        console.log(formattedMsg);
-        if (imageUrl) {
-            console.log(chalk.cyan(`\nImage URL: ${imageUrl}`));
-        }
-        console.log(chalk.bold('---------------------'));
-
-        if (draftOnly) {
-            const manualPost: ManualPost = {
-                id,
-                createdAt,
-                updatedAt: new Date().toISOString(),
-                rawInput,
-                formattedPost: post,
-                provider: process.env.AI_PROVIDER || 'gemini',
-                model: process.env.AI_PROVIDER === 'openrouter' ? (process.env.OPENROUTER_MODEL || '') : (process.env.GEMINI_MODEL || ''),
-                published: false,
-                source: post.source,
-                sourceUrl: post.url,
-                imageUrl: imageUrl || undefined,
-                tags: post.tags
-            };
-            saveManualPost(manualPost);
-            console.log(chalk.green(`\n✓ Generated & saved draft with ID: ${id}`));
-            break;
-        }
-
-        console.log('\nActions:');
-        console.log('1. Edit headline');
-        console.log('2. Edit body');
-        console.log('3. Edit source');
-        console.log('4. Edit URL');
-        console.log('5. Edit tags');
-        console.log('6. Regenerate formatting (using AI)');
-        console.log('7. Publish');
-        console.log('8. Save as draft & Exit');
-        console.log('9. Cancel & Delete');
-
-        const action = await askQuestion('Choose action [1-9]');
-
-        if (action === '1') {
-            post.headline = await askQuestion('New Headline', post.headline);
-        } else if (action === '2') {
-            console.log(chalk.gray('(Editing Body: Enter new text below)'));
-            post.body = await askQuestion('New Body', post.body);
-        } else if (action === '3') {
-            post.source = await askQuestion('New Source', post.source);
-        } else if (action === '4') {
-            post.url = await askQuestion('New URL', post.url);
-        } else if (action === '5') {
-            const tagsInput = await askQuestion('New Tags (comma-separated)', post.tags.join(', '));
-            post.tags = tagsInput.split(',').map(t => t.trim()).filter(Boolean);
-        } else if (action === '6') {
-            const spinner = ora('Regenerating formatting via AI...').start();
-            try {
-                const result = await formatTextWithAI(rawInput, style, template);
-                post = result.post;
-                spinner.succeed('Regenerated successfully!');
-            } catch (err: any) {
-                spinner.fail(`Failed to regenerate: ${err.message || err}`);
-            }
-        } else if (action === '7') {
-            const publishedDetails = await publishFlow(post, imageUrl, template);
-            if (publishedDetails) {
-                const manualPost: ManualPost = {
-                    id,
-                    createdAt,
-                    updatedAt: new Date().toISOString(),
-                    rawInput,
-                    formattedPost: post,
-                    provider: process.env.AI_PROVIDER || 'gemini',
-                    model: process.env.AI_PROVIDER === 'openrouter' ? (process.env.OPENROUTER_MODEL || '') : (process.env.GEMINI_MODEL || ''),
-                    published: true,
-                    telegramMessageId: publishedDetails.messageIds,
-                    telegramChannel: publishedDetails.channels,
-                    source: post.source,
-                    sourceUrl: post.url,
-                    imageUrl: imageUrl || undefined,
-                    tags: post.tags
-                };
-                saveManualPost(manualPost);
-                console.log(chalk.green('\n✓ Successfully published and saved to history!'));
+    while (currentState !== 'Completed' && currentState !== 'Cancelled') {
+        switch (currentState) {
+            case 'CollectInput': {
+                const collected = await collectMultilineInput();
+                if (collected === null) {
+                    currentState = 'Cancelled';
+                    console.log(chalk.yellow('Cancelled.'));
+                    break;
+                }
+                rawInput = collected;
+                if (!rawInput.trim()) {
+                    currentState = 'Cancelled';
+                    console.log(chalk.yellow('No input provided.'));
+                    break;
+                }
+                currentState = 'Generating';
                 break;
             }
-        } else if (action === '8') {
-            const manualPost: ManualPost = {
-                id,
-                createdAt,
-                updatedAt: new Date().toISOString(),
-                rawInput,
-                formattedPost: post,
-                provider: process.env.AI_PROVIDER || 'gemini',
-                model: process.env.AI_PROVIDER === 'openrouter' ? (process.env.OPENROUTER_MODEL || '') : (process.env.GEMINI_MODEL || ''),
-                published: false,
-                source: post.source,
-                sourceUrl: post.url,
-                imageUrl: imageUrl || undefined,
-                tags: post.tags
-            };
-            saveManualPost(manualPost);
-            console.log(chalk.green(`\n✓ Saved draft with ID: ${id}`));
-            break;
-        } else if (action === '9') {
-            console.log(chalk.yellow('\nDraft discarded.'));
-            break;
+
+            case 'Generating': {
+                const configCheck = validateAIConfig();
+                if (!configCheck.valid) {
+                    console.error(chalk.red(`\n✗ Configuration Error: ${configCheck.error}`));
+                    
+                    console.log('\nAI formatting failed. Choose an option:');
+                    console.log('1. Retry AI');
+                    console.log('2. Edit manually');
+                    console.log('3. Publish raw');
+                    console.log('4. Cancel');
+
+                    const choice = await askQuestion('Choose option [1-4]');
+                    if (choice === '1') {
+                        // stays in Generating
+                    } else if (choice === '2') {
+                        post = { headline: 'Draft Headline', body: rawInput, source: '', url: '', tags: [] };
+                        currentState = 'Editing';
+                    } else if (choice === '3') {
+                        post = { headline: 'Raw Update', body: rawInput, source: '', url: '', tags: [] };
+                        currentState = 'Preview';
+                    } else {
+                        currentState = 'Cancelled';
+                        console.log(chalk.yellow('Cancelled.'));
+                    }
+                    break;
+                }
+
+                const providerName = (process.env.AI_PROVIDER || 'gemini').toUpperCase();
+                const spinner = ora(`Sending to ${providerName}...`).start();
+
+                try {
+                    const result = await formatTextWithAI(rawInput, style, template);
+                    post = result.post;
+                    spinner.succeed('AI formatting completed!');
+                    currentState = 'Preview';
+                } catch (err: any) {
+                    spinner.fail();
+                    logDetailedAIError(err);
+
+                    console.log('\nAI formatting failed. Choose an option:');
+                    console.log('1. Retry AI');
+                    console.log('2. Edit manually');
+                    console.log('3. Publish raw');
+                    console.log('4. Cancel');
+
+                    const choice = await askQuestion('Choose option [1-4]');
+                    if (choice === '1') {
+                        // stays in Generating
+                    } else if (choice === '2') {
+                        post = { headline: 'Draft Headline', body: rawInput, source: '', url: '', tags: [] };
+                        currentState = 'Editing';
+                    } else if (choice === '3') {
+                        post = { headline: 'Raw Update', body: rawInput, source: '', url: '', tags: [] };
+                        currentState = 'Preview';
+                    } else {
+                        currentState = 'Cancelled';
+                        console.log(chalk.yellow('Cancelled.'));
+                    }
+                }
+                break;
+            }
+
+            case 'Preview': {
+                const previewMsg = formatPreviewMessage(post, template);
+
+                console.log(chalk.bold('\n━━━━━━━━━━━━━━━━━━━━━━━━━━'));
+                console.log(previewMsg);
+                if (imageUrl) {
+                    console.log(chalk.cyan(`\nImage URL: ${imageUrl}`));
+                }
+                console.log(chalk.bold('━━━━━━━━━━━━━━━━━━━━━━━━━━\n'));
+
+                if (draftOnly) {
+                    const manualPost: ManualPost = {
+                        id,
+                        createdAt,
+                        updatedAt: new Date().toISOString(),
+                        rawInput,
+                        formattedPost: post,
+                        provider: process.env.AI_PROVIDER || 'gemini',
+                        model: process.env.AI_PROVIDER === 'openrouter' ? (process.env.OPENROUTER_MODEL || '') : (process.env.GEMINI_MODEL || ''),
+                        published: false,
+                        source: post.source,
+                        sourceUrl: post.url,
+                        imageUrl: imageUrl || undefined,
+                        tags: post.tags
+                    };
+                    saveManualPost(manualPost);
+                    console.log(chalk.green(`\n✓ Generated & saved draft with ID: ${id}`));
+                    currentState = 'Completed';
+                    break;
+                }
+
+                console.log('Commands:');
+                console.log('[P] Publish');
+                console.log('[E] Edit');
+                console.log('[R] Regenerate');
+                console.log('[C] Cancel');
+
+                const choice = (await askQuestion('Choose action [P, E, R, C]')).toUpperCase();
+
+                if (choice === 'P') {
+                    currentState = 'Publishing';
+                } else if (choice === 'E') {
+                    currentState = 'Editing';
+                } else if (choice === 'R') {
+                    currentState = 'Generating';
+                } else if (choice === 'C') {
+                    const manualPost: ManualPost = {
+                        id,
+                        createdAt,
+                        updatedAt: new Date().toISOString(),
+                        rawInput,
+                        formattedPost: post,
+                        provider: process.env.AI_PROVIDER || 'gemini',
+                        model: process.env.AI_PROVIDER === 'openrouter' ? (process.env.OPENROUTER_MODEL || '') : (process.env.GEMINI_MODEL || ''),
+                        published: false,
+                        source: post.source,
+                        sourceUrl: post.url,
+                        imageUrl: imageUrl || undefined,
+                        tags: post.tags
+                    };
+                    saveManualPost(manualPost);
+                    console.log(chalk.yellow(`\nCancelled. Draft saved as ID: ${id}`));
+                    currentState = 'Cancelled';
+                }
+                break;
+            }
+
+            case 'Editing': {
+                console.log('\nEdit Options:');
+                console.log('1. Edit headline');
+                console.log('2. Edit body');
+                console.log('3. Edit source');
+                console.log('4. Edit URL');
+                console.log('5. Edit tags');
+                console.log('6. Done (Back to Preview)');
+
+                const choice = await askQuestion('Choose option [1-6]');
+
+                if (choice === '1') {
+                    post.headline = await askQuestion('New Headline', post.headline);
+                } else if (choice === '2') {
+                    console.log(chalk.gray('(Editing Body: Enter new text below)'));
+                    post.body = await askQuestion('New Body', post.body);
+                } else if (choice === '3') {
+                    post.source = await askQuestion('New Source', post.source);
+                } else if (choice === '4') {
+                    post.url = await askQuestion('New URL', post.url);
+                } else if (choice === '5') {
+                    const tagsInput = await askQuestion('New Tags (comma-separated)', post.tags.join(', '));
+                    post.tags = tagsInput.split(',').map(t => t.trim()).filter(Boolean);
+                } else if (choice === '6') {
+                    currentState = 'Preview';
+                }
+                break;
+            }
+
+            case 'Publishing': {
+                const botToken = process.env.BOT_TOKEN;
+                const channelsEnv = process.env.CHANNELS;
+
+                if (!botToken || !channelsEnv) {
+                    console.error(chalk.red('✗ Error: Telegram bot config (BOT_TOKEN, CHANNELS) missing in .env.'));
+                    currentState = 'Preview';
+                    break;
+                }
+
+                const channels = channelsEnv.split(',').map(c => c.trim()).filter(Boolean);
+
+                console.log(chalk.bold('\nDestination Channels:'));
+                channels.forEach((ch, idx) => {
+                    console.log(`${idx + 1}. ${ch}`);
+                });
+                console.log(`${channels.length + 1}. All Channels`);
+
+                const selection = await askQuestion(`Publish to [1-${channels.length + 1}]`, `${channels.length + 1}`);
+                const selectedChannels: string[] = [];
+
+                const parsedSelection = parseInt(selection, 10);
+                if (isNaN(parsedSelection) || parsedSelection === channels.length + 1) {
+                    selectedChannels.push(...channels);
+                } else if (parsedSelection >= 1 && parsedSelection <= channels.length) {
+                    selectedChannels.push(channels[parsedSelection - 1]);
+                } else {
+                    console.log(chalk.red('✗ Invalid selection.'));
+                    currentState = 'Preview';
+                    break;
+                }
+
+                const formattedMsg = formatManualPostMessage(post, template);
+                const chunks = splitMessage(formattedMsg, imageUrl ? 1024 : 4096, 4096);
+
+                const publishedIds: string[] = [];
+                let successCount = 0;
+
+                for (const channelId of selectedChannels) {
+                    console.log(chalk.gray(`Publishing to ${channelId}...`));
+                    try {
+                        const baseUrl = `https://api.telegram.org/bot${botToken}`;
+                        let firstMsgId = '';
+                        if (imageUrl) {
+                            const response = await axios.post(`${baseUrl}/sendPhoto`, {
+                                chat_id: channelId,
+                                photo: imageUrl,
+                                caption: chunks[0],
+                                parse_mode: 'MarkdownV2'
+                            }, { timeout: 15000 });
+                            firstMsgId = response.data?.result?.message_id?.toString() || '';
+                        } else {
+                            const response = await axios.post(`${baseUrl}/sendMessage`, {
+                                chat_id: channelId,
+                                text: chunks[0],
+                                parse_mode: 'MarkdownV2'
+                            }, { timeout: 15000 });
+                            firstMsgId = response.data?.result?.message_id?.toString() || '';
+                        }
+
+                        if (firstMsgId) {
+                            publishedIds.push(firstMsgId);
+                        }
+
+                        for (let i = 1; i < chunks.length; i++) {
+                            const response = await axios.post(`${baseUrl}/sendMessage`, {
+                                chat_id: channelId,
+                                text: chunks[i],
+                                parse_mode: 'MarkdownV2',
+                                reply_to_message_id: firstMsgId ? parseInt(firstMsgId, 10) : undefined
+                            }, { timeout: 15000 });
+                            const subId = response.data?.result?.message_id?.toString() || '';
+                            if (subId) {
+                                publishedIds.push(subId);
+                            }
+                        }
+
+                        console.log(chalk.green(`✔ Published successfully to ${channelId}`));
+                        successCount++;
+                    } catch (err: any) {
+                        const errMsg = err.response?.data?.description || err.message || err;
+                        console.error(chalk.red(`✗ Failed to publish to ${channelId}: ${errMsg}`));
+                    }
+                }
+
+                if (successCount > 0) {
+                    const manualPost: ManualPost = {
+                        id,
+                        createdAt,
+                        updatedAt: new Date().toISOString(),
+                        rawInput,
+                        formattedPost: post,
+                        provider: process.env.AI_PROVIDER || 'gemini',
+                        model: process.env.AI_PROVIDER === 'openrouter' ? (process.env.OPENROUTER_MODEL || '') : (process.env.GEMINI_MODEL || ''),
+                        published: true,
+                        telegramMessageId: publishedIds,
+                        telegramChannel: selectedChannels,
+                        source: post.source,
+                        sourceUrl: post.url,
+                        imageUrl: imageUrl || undefined,
+                        tags: post.tags
+                    };
+                    saveManualPost(manualPost);
+                    console.log(chalk.green('\n✔ Published successfully'));
+                    currentState = 'Completed';
+                } else {
+                    console.log(chalk.red('\n✗ Publishing failed for all channels. Returning to Preview.'));
+                    currentState = 'Preview';
+                }
+                break;
+            }
         }
     }
 }
 
-/**
- * Commands Implementations
- */
-
 export async function runWrite(): Promise<void> {
-    const configCheck = validateAIConfig();
-    if (!configCheck.valid) {
-        console.error(chalk.red(`\n✗ Configuration Error: ${configCheck.error}`));
-        return;
-    }
-
     try {
         console.log(chalk.bold('Interactive Manual Post Builder'));
         console.log(chalk.gray('Press Enter to skip any field.\n'));
@@ -509,54 +554,31 @@ export async function runWrite(): Promise<void> {
         if (priority) rawInput += `Priority: ${priority}\n`;
         if (additionalNotes) rawInput += `Additional Notes: ${additionalNotes}\n`;
 
-        const style = 'neutral';
-        const template = process.env.DEFAULT_TEMPLATE || 'update';
-
-        await processAIFormattingWorkflow(rawInput, imageUrl, style, template);
+        await runInteractiveFSM({
+            initialState: 'Generating',
+            rawInput,
+            imageUrl,
+            post: { headline, body: summary, source: sourceName, url: sourceUrl, tags }
+        });
     } finally {
         closeRl();
     }
 }
 
 export async function runAI(options: { style?: string }): Promise<void> {
-    const configCheck = validateAIConfig();
-    if (!configCheck.valid) {
-        console.error(chalk.red(`\n✗ Configuration Error: ${configCheck.error}`));
-        return;
-    }
-
     try {
         const style = (options.style || 'neutral') as 'neutral' | 'brief' | 'detailed';
-        const template = process.env.DEFAULT_TEMPLATE || 'update';
-
-        const rawInput = await collectMultilineInput();
-
-        if (rawInput === null) {
-            console.log(chalk.yellow('Cancelled.'));
-            return;
-        }
-
-        if (!rawInput.trim()) {
-            console.log(chalk.yellow('No input provided.'));
-            return;
-        }
-
-        await processAIFormattingWorkflow(rawInput, '', style, template);
+        await runInteractiveFSM({
+            initialState: 'CollectInput',
+            style
+        });
     } finally {
         closeRl();
     }
 }
 
 export async function runPublish(filePath: string): Promise<void> {
-    const configCheck = validateAIConfig();
-    if (!configCheck.valid) {
-        console.error(chalk.red(`\n✗ Configuration Error: ${configCheck.error}`));
-        return;
-    }
-
     try {
-        const template = process.env.DEFAULT_TEMPLATE || 'update';
-
         if (!filePath) {
             console.error(chalk.red('✗ Error: File path is required.'));
             return;
@@ -569,22 +591,19 @@ export async function runPublish(filePath: string): Promise<void> {
         }
 
         const rawInput = fs.readFileSync(absolutePath, 'utf-8');
-        await processAIFormattingWorkflow(rawInput, '', 'neutral', template);
+        await runInteractiveFSM({
+            initialState: 'Generating',
+            rawInput
+        });
     } finally {
         closeRl();
     }
 }
 
 export async function runDraft(filePath?: string): Promise<void> {
-    const configCheck = validateAIConfig();
-    if (!configCheck.valid) {
-        console.error(chalk.red(`\n✗ Configuration Error: ${configCheck.error}`));
-        return;
-    }
-
     try {
-        const template = process.env.DEFAULT_TEMPLATE || 'update';
         let rawInput = '';
+        let initialState: 'CollectInput' | 'Generating' = 'CollectInput';
 
         if (filePath) {
             const absolutePath = path.resolve(process.cwd(), filePath);
@@ -593,33 +612,20 @@ export async function runDraft(filePath?: string): Promise<void> {
                 return;
             }
             rawInput = fs.readFileSync(absolutePath, 'utf-8');
-        } else {
-            const input = await collectMultilineInput();
-            if (input === null) {
-                console.log(chalk.yellow('Cancelled.'));
-                return;
-            }
-            rawInput = input;
+            initialState = 'Generating';
         }
 
-        if (!rawInput.trim()) {
-            console.log(chalk.yellow('No input provided.'));
-            return;
-        }
-
-        await processAIFormattingWorkflow(rawInput, '', 'neutral', template, undefined, true);
+        await runInteractiveFSM({
+            initialState,
+            rawInput,
+            draftOnly: true
+        });
     } finally {
         closeRl();
     }
 }
 
 export async function runEdit(id: string): Promise<void> {
-    const configCheck = validateAIConfig();
-    if (!configCheck.valid) {
-        console.error(chalk.red(`\n✗ Configuration Error: ${configCheck.error}`));
-        return;
-    }
-
     try {
         const posts = loadManualPosts();
         const post = posts.find(p => p.id === id);
@@ -631,7 +637,15 @@ export async function runEdit(id: string): Promise<void> {
 
         const template = process.env.DEFAULT_TEMPLATE || 'update';
         console.log(chalk.bold(`Editing Draft [${id}]`));
-        await previewAndEditLoop(post.formattedPost, post.rawInput, post.imageUrl || '', 'neutral', template, post.id);
+        
+        await runInteractiveFSM({
+            initialState: 'Preview',
+            post: post.formattedPost,
+            rawInput: post.rawInput,
+            imageUrl: post.imageUrl || '',
+            existingPostId: post.id,
+            template
+        });
     } finally {
         closeRl();
     }
@@ -650,15 +664,14 @@ export async function runResend(id: string): Promise<void> {
         const template = process.env.DEFAULT_TEMPLATE || 'update';
         console.log(chalk.bold(`Resending Post [${id}]: "${post.formattedPost.headline}"`));
 
-        const publishedDetails = await publishFlow(post.formattedPost, post.imageUrl || '', template);
-        if (publishedDetails) {
-            post.published = true;
-            post.telegramMessageId = publishedDetails.messageIds;
-            post.telegramChannel = publishedDetails.channels;
-            post.updatedAt = new Date().toISOString();
-            saveManualPost(post);
-            console.log(chalk.green('\n✓ Successfully republished!'));
-        }
+        await runInteractiveFSM({
+            initialState: 'Publishing',
+            post: post.formattedPost,
+            rawInput: post.rawInput,
+            imageUrl: post.imageUrl || '',
+            existingPostId: post.id,
+            template
+        });
     } finally {
         closeRl();
     }
