@@ -1,13 +1,11 @@
-import { NewsItem } from '../../types/news.js';
-import { BaseProvider } from '../base.js';
+import { NewsItem, NewsProvider } from '../../types/news.js';
 
-export class YoutubeProvider extends BaseProvider {
-    readonly name = 'YouTube';
-
-    async fetch(): Promise<NewsItem[]> {
-        return this.safeFetch(async () => {
-            // SKELETON: Fetch trending news from YouTube
+export function createYoutubeProvider(): NewsProvider {
+    return {
+        name: 'YouTube',
+        async fetch(): Promise<NewsItem[]> {
+            // TODO: Implement YouTube API integration in the future
             return [];
-        });
-    }
+        }
+    };
 }

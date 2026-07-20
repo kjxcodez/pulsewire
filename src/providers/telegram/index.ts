@@ -1,13 +1,11 @@
-import { NewsItem } from '../../types/news.js';
-import { BaseProvider } from '../base.js';
+import { NewsItem, NewsProvider } from '../../types/news.js';
 
-export class TelegramProvider extends BaseProvider {
-    readonly name = 'Telegram';
-
-    async fetch(): Promise<NewsItem[]> {
-        return this.safeFetch(async () => {
-            // SKELETON: Fetch trending news from Telegram channels
+export function createTelegramProvider(): NewsProvider {
+    return {
+        name: 'Telegram',
+        async fetch(): Promise<NewsItem[]> {
+            // TODO: Implement Telegram Channel scraping or API integration in the future
             return [];
-        });
-    }
+        }
+    };
 }

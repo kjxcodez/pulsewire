@@ -7,13 +7,29 @@ export function runSources(): void {
         .map(f => f.trim())
         .filter(Boolean);
 
-    if (feeds.length === 0) {
-        console.log(chalk.yellow('ℹ No RSS feeds configured in .env file.'));
-        return;
+    const rssSearchesEnv = process.env.RSS_SEARCHES;
+    const searches = (rssSearchesEnv || '')
+        .split(',')
+        .map(s => s.trim())
+        .filter(Boolean);
+
+    console.log(chalk.bold('Configured Sourcing:'));
+
+    if (feeds.length > 0) {
+        console.log(chalk.green(`\n✓ Loaded ${feeds.length} RSS feeds`));
+        feeds.forEach((feed) => {
+            console.log(chalk.gray(`- ${feed}`));
+        });
+    } else {
+        console.log(chalk.yellow('\nℹ No RSS feeds configured.'));
     }
 
-    console.log(chalk.green(`✓ Loaded ${feeds.length} feeds`));
-    feeds.forEach((feed) => {
-        console.log(chalk.gray(`- ${feed}`));
-    });
+    if (searches.length > 0) {
+        console.log(chalk.green(`\n✓ Loaded ${searches.length} Google News searches`));
+        searches.forEach((search) => {
+            console.log(chalk.gray(`- ${search}`));
+        });
+    } else {
+        console.log(chalk.yellow('\nℹ No Google News searches configured.'));
+    }
 }

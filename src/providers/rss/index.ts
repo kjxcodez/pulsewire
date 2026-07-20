@@ -1,7 +1,6 @@
 import axios from 'axios';
 import Parser from 'rss-parser';
-import { NewsItem } from '../../types/news.js';
-import { BaseProvider } from '../base.js';
+import { NewsItem, NewsProvider } from '../../types/news.js';
 
 const parser = new Parser();
 
@@ -12,7 +11,7 @@ async function sleep(ms: number): Promise<void> {
 async function getWithRetry(url: string, retries = 2, delay = 1000): Promise<any> {
     try {
         return await axios.get(url, {
-            timeout: 10000,
+            timeout: 10000, // 10s request timeout
             headers: {
                 'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
                 'Accept': 'application/rss+xml, application/rdf+xml, application/atom+xml, application/xml, text/xml, */*'
@@ -22,104 +21,96 @@ async function getWithRetry(url: string, retries = 2, delay = 1000): Promise<any
         if (retries <= 0) {
             throw error;
         }
-        console.warn(`[Warning] Request to ${url} failed: ${error.message || error}. Retrying in ${delay}ms...`);
+        console.warn(`[Warning] [RSS] Request to ${url} failed: ${error.message || error}. Retrying in ${delay}ms...`);
         await sleep(delay);
         return getWithRetry(url, retries - 1, delay * 2);
     }
 }
 
-export class RssProvider extends BaseProvider {
-    readonly name = 'RSS';
-    private feeds: string[];
+export function createRssProvider(feeds: string[]): NewsProvider {
+    return {
+        name: 'RSS',
+        async fetch(): Promise<NewsItem[]> {
+            const results: NewsItem[] = [];
 
-    constructor(feeds: string[]) {
-        super();
-        this.feeds = feeds;
-    }
+            for (const url of feeds) {
+                const trimmedUrl = url.trim();
+                if (!trimmedUrl) continue;
 
-    async fetch(): Promise<NewsItem[]> {
-        this.stats.feedsChecked = 0;
-        this.stats.errors = 0;
-
-        const results: NewsItem[] = [];
-        for (const url of this.feeds) {
-            const trimmedUrl = url.trim();
-            if (!trimmedUrl) continue;
-
-            const items = await this.fetchFeed(trimmedUrl);
-            results.push(...items);
-        }
-        return results;
-    }
-
-    private async fetchFeed(url: string): Promise<NewsItem[]> {
-        try {
-            const response = await getWithRetry(url);
-            this.stats.feedsChecked++;
-
-            const xml = response.data;
-            if (!xml || typeof xml !== 'string') {
-                this.stats.errors++;
-                console.error(`[Error] Empty or invalid response from feed: ${url}`);
-                return [];
-            }
-
-            let feed;
-            try {
-                feed = await parser.parseString(xml);
-            } catch (parseError: any) {
-                this.stats.errors++;
-                console.error(`[Error] Failed to parse XML for feed ${url}: ${parseError.message || parseError}`);
-                return [];
-            }
-
-            if (!feed.items) {
-                return [];
-            }
-
-            const sourceName = feed.title || new URL(url).hostname || 'RSS Feed';
-
-            const normalizedItems: NewsItem[] = [];
-            for (const item of feed.items) {
-                let image: string | undefined = undefined;
-                if (item.enclosure && item.enclosure.url) {
-                    image = item.enclosure.url;
-                } else {
-                    const mediaContent = (item as any)['media:content'] || (item as any)['media:thumbnail'];
-                    if (mediaContent) {
-                        if (Array.isArray(mediaContent) && mediaContent.length > 0) {
-                            image = mediaContent[0].$?.url || mediaContent[0].url;
-                        } else if (mediaContent.$?.url) {
-                            image = mediaContent.$?.url;
-                        } else if (mediaContent.url) {
-                            image = mediaContent.url;
-                        }
+                try {
+                    const response = await getWithRetry(trimmedUrl);
+                    const xml = response.data;
+                    if (!xml || typeof xml !== 'string') {
+                        console.error(`[Error] [RSS] Empty response from feed: ${trimmedUrl}`);
+                        continue;
                     }
-                }
 
-                const publishedAt = item.pubDate ? new Date(item.pubDate) : new Date();
+                    let feed;
+                    try {
+                        feed = await parser.parseString(xml);
+                    } catch (parseError: any) {
+                        console.error(`[Error] [RSS] Failed to parse XML for feed ${trimmedUrl}: ${parseError.message || parseError}`);
+                        continue;
+                    }
 
-                // Validate and normalize via BaseProvider helper
-                const validated = this.validateArticle({
-                    id: item.guid,
-                    title: item.title || '',
-                    description: item.contentSnippet || item.content || item.summary || '',
-                    url: item.link || '',
-                    image,
-                    source: sourceName,
-                    publishedAt: isNaN(publishedAt.getTime()) ? new Date() : publishedAt
-                });
+                    if (!feed.items) continue;
 
-                if (validated) {
-                    normalizedItems.push(validated);
+                    const sourceName = feed.title || new URL(trimmedUrl).hostname || 'RSS Feed';
+
+                    for (const item of feed.items) {
+                        const title = (item.title || '').trim();
+                        const link = (item.link || item.guid || '').trim();
+
+                        if (!title || !link) continue;
+
+                        try {
+                            new URL(link);
+                        } catch {
+                            continue;
+                        }
+
+                        let image: string | undefined = undefined;
+                        if (item.enclosure && item.enclosure.url) {
+                            image = item.enclosure.url;
+                        } else {
+                            const mediaContent = (item as any)['media:content'] || (item as any)['media:thumbnail'];
+                            if (mediaContent) {
+                                if (Array.isArray(mediaContent) && mediaContent.length > 0) {
+                                    image = mediaContent[0].$?.url || mediaContent[0].url;
+                                } else if (mediaContent.$?.url) {
+                                    image = mediaContent.$?.url;
+                                } else if (mediaContent.url) {
+                                    image = mediaContent.url;
+                                }
+                            }
+                        }
+
+                        const publishedAt = item.pubDate ? new Date(item.pubDate) : new Date();
+
+                        // Clean HTML tags from description
+                        let description = (item.contentSnippet || item.content || item.summary || '').trim();
+                        description = description.replace(/<[^>]*>/g, '');
+
+                        results.push({
+                            id: item.guid || link,
+                            title,
+                            description,
+                            url: link,
+                            image,
+                            source: sourceName,
+                            author: item.creator,
+                            publishedAt: isNaN(publishedAt.getTime()) ? new Date() : publishedAt,
+                            tags: Array.isArray(item.categories)
+                                ? item.categories.map((c: any) => typeof c === 'string' ? c : c?._ || '')
+                                : []
+                        });
+                    }
+                } catch (error: any) {
+                    console.error(`[Error] [RSS] Failed to fetch feed ${trimmedUrl}: ${error.message || error}`);
                 }
             }
 
-            return normalizedItems;
-        } catch (error: any) {
-            this.stats.errors++;
-            console.error(`[Error] Failed to fetch feed ${url} after retries: ${error.message || error}`);
-            return [];
+            return results;
         }
-    }
+    };
 }

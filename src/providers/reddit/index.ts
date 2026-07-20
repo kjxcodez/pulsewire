@@ -1,13 +1,11 @@
-import { NewsItem } from '../../types/news.js';
-import { BaseProvider } from '../base.js';
+import { NewsItem, NewsProvider } from '../../types/news.js';
 
-export class RedditProvider extends BaseProvider {
-    readonly name = 'Reddit';
-
-    async fetch(): Promise<NewsItem[]> {
-        return this.safeFetch(async () => {
-            // SKELETON: Fetch trending news from Reddit
+export function createRedditProvider(): NewsProvider {
+    return {
+        name: 'Reddit',
+        async fetch(): Promise<NewsItem[]> {
+            // TODO: Implement Reddit API or RSS integration in the future
             return [];
-        });
-    }
+        }
+    };
 }
